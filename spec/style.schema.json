@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://artpipeline.local/spec/style.schema.json",
+  "title": "项目级风格规范 v0",
+  "description": "formLanguage 在 stage1 门槛检查，shadingLanguage 在 stage2 门槛检查，因此两者在文件层面可暂缺；一旦给出，三个枚举字段加 notes 必填，refs 可选。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "id", "name"],
+  "properties": {
+    "schemaVersion": { "const": 0 },
+    "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$" },
+    "name": { "type": "string", "minLength": 1 },
+    "formLanguage": {
+      "type": "object", "additionalProperties": false,
+      "required": ["silhouetteExaggeration", "bevel", "detailDensity", "notes"],
+      "properties": {
+        "silhouetteExaggeration": { "enum": ["low", "medium", "high"] },
+        "bevel": { "enum": ["sharp", "soft", "chunky"] },
+        "detailDensity": { "enum": ["low", "medium", "high"] },
+        "notes": { "type": "string" },
+        "refs": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "shadingLanguage": {
+      "type": "object", "additionalProperties": false,
+      "required": ["model", "outline", "textureFrequency", "notes"],
+      "properties": {
+        "model": { "enum": ["pbr", "stylized_pbr", "toon", "painted"] },
+        "outline": { "enum": ["none", "thin", "bold"] },
+        "textureFrequency": { "enum": ["low", "medium", "high"] },
+        "paletteConstraints": { "type": "string" },
+        "notes": { "type": "string" },
+        "refs": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}

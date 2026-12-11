@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://artpipeline.local/spec/board.schema.json",
+  "title": "参考看板 v1",
+  "description": "结构校验。id 与目录名一致、target / baseCameras 的用法、confirmed 是否已登记等语义检查由 tools/validate.py 的规则完成。paintover 看板的 target 是机位，其 confirmed 条目为 {path, source}：path 为写入该机位 stage2Paintover 的目标画面，source 为选定的候选或简报图。asset 看板的 target 为资产 ID，其 confirmed 条目为 {path, source}：path 为复制到资产目录并加入该资产 designs 的设定图，source 为选定的候选或简报图。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "id", "kind", "status", "brief", "rounds", "confirmed"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "id": { "$ref": "#/$defs/id" },
+    "kind": { "enum": ["space", "form", "mood", "paintover", "asset"] },
+    "status": { "enum": ["discussing", "generating", "reviewing", "confirmed"] },
+    "target": { "$ref": "#/$defs/id" },
+    "brief": {
+      "type": "object", "additionalProperties": false, "required": ["text", "images"],
+      "properties": {
+        "text": { "type": "string" },
+        "images": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["path"],
+            "properties": { "path": { "$ref": "#/$defs/path" }, "note": { "type": "string" } }
+          }
+        },
+        "baseCameras": { "$ref": "#/$defs/idList" }
+      }
+    },
+    "rounds": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["index", "prompt", "inputs", "candidates", "picks"],
+        "properties": {
+          "index": { "type": "integer", "minimum": 1 },
+          "prompt": { "type": "string" },
+          "inputs": { "type": "array", "items": { "$ref": "#/$defs/path" } },
+          "candidates": {
+            "type": "array",
+            "items": {
+              "type": "object", "additionalProperties": false, "required": ["path"],
+              "properties": {
+                "path": { "$ref": "#/$defs/path" },
+                "rejected": {
+                  "type": "object", "additionalProperties": false, "required": ["by", "reason"],
+                  "properties": { "by": { "enum": ["agent", "user"] }, "reason": { "type": "string" } }
+                }
+              }
+            }
+          },
+          "picks": { "type": "array", "items": { "$ref": "#/$defs/path" } },
+          "comment": { "type": "string" },
+          "summary": { "type": "string" },
+          "camera": { "$ref": "#/$defs/id" },
+          "failed": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "discussion": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["role", "text"],
+        "properties": { "role": { "enum": ["user", "agent"] }, "text": { "type": "string" } }
+      }
+    },
+    "proposal": {
+      "type": "object", "additionalProperties": false, "required": ["ready", "summary", "prompt", "camera", "inputs"],
+      "properties": {
+        "ready": { "type": "boolean" },
+        "summary": { "type": "string" },
+        "prompt": { "type": "string" },
+        "camera": { "anyOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }] },
+        "inputs": { "type": "array", "items": { "$ref": "#/$defs/path" } }
+      }
+    },
+    "confirmed": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["path"],
+        "properties": { "path": { "$ref": "#/$defs/path" }, "refId": { "$ref": "#/$defs/id" }, "source": { "$ref": "#/$defs/path" } }
+      }
+    }
+  },
+  "$defs": {
+    "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$" },
+    "idList": { "type": "array", "items": { "$ref": "#/$defs/id" } },
+    "path": { "type": "string", "minLength": 1 }
+  }
+}

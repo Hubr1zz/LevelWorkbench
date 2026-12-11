@@ -1,0 +1,377 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://artpipeline.local/spec/scene.schema.json",
+  "title": "场景规范 v1",
+  "description": "结构校验：类型、枚举、必填、ID 格式。引用是否存在、refs/designFill 二选一等语义检查由 tools/validate.py 的规则完成。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "meta", "refs", "terrain", "templates", "forms", "colonies", "water", "cameras", "assumptions", "reviewNotes"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "meta": { "$ref": "#/$defs/meta" },
+    "refs": { "type": "array", "items": { "$ref": "#/$defs/ref" } },
+    "terrain": { "$ref": "#/$defs/terrain" },
+    "templates": { "type": "array", "items": { "$ref": "#/$defs/template" } },
+    "forms": { "type": "array", "items": { "$ref": "#/$defs/form" } },
+    "colonies": { "type": "array", "items": { "$ref": "#/$defs/colony" } },
+    "water": { "type": "array", "items": { "$ref": "#/$defs/water" } },
+    "cameras": { "type": "array", "items": { "$ref": "#/$defs/camera" } },
+    "navigation": { "$ref": "#/$defs/navigation" },
+    "atmosphere": { "$ref": "#/$defs/atmosphere" },
+    "assumptions": { "type": "array", "items": { "$ref": "#/$defs/assumption" } },
+    "reviewNotes": { "type": "array", "items": { "$ref": "#/$defs/reviewNote" } },
+    "assets": { "type": "array", "items": { "$ref": "#/$defs/asset" } }
+  },
+  "$defs": {
+    "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$" },
+    "idList": { "type": "array", "items": { "$ref": "#/$defs/id" } },
+    "path": { "type": "string", "minLength": 1 },
+    "vec2": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+    "vec3": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+    "positive": { "type": "number", "exclusiveMinimum": 0 },
+    "nonNegative": { "type": "number", "minimum": 0 },
+    "range": { "type": "array", "items": { "type": "number", "minimum": 0 }, "minItems": 2, "maxItems": 2 },
+    "stage": { "enum": ["stage1", "stage2", "build"] },
+    "depthBand": { "enum": ["fore", "mid", "far", "sky"] },
+    "nav": { "enum": ["auto", "walkable", "blocked", "decor", "vista"] },
+    "designFill": {
+      "type": "object", "additionalProperties": false, "required": ["assumption"],
+      "properties": { "assumption": { "$ref": "#/$defs/id" } }
+    },
+    "approval": {
+      "type": "object", "additionalProperties": false, "required": ["by", "date"],
+      "properties": { "by": { "type": "string", "minLength": 1 }, "date": { "type": "string", "minLength": 1 }, "note": { "type": "string" } }
+    },
+    "meta": {
+      "type": "object", "additionalProperties": false,
+      "required": ["title", "intent", "purpose", "stage", "style", "bounds", "scale"],
+      "properties": {
+        "title": { "type": "string", "minLength": 1 },
+        "intent": { "type": "string" },
+        "purpose": { "enum": ["showcase", "playable"] },
+        "stage": { "$ref": "#/$defs/stage" },
+        "style": { "$ref": "#/$defs/path" },
+        "bounds": {
+          "type": "object", "additionalProperties": false, "required": ["min", "max"],
+          "properties": { "min": { "$ref": "#/$defs/vec3" }, "max": { "$ref": "#/$defs/vec3" } }
+        },
+        "scale": {
+          "type": "object", "additionalProperties": false, "required": ["characterHeight"],
+          "properties": { "characterHeight": { "$ref": "#/$defs/positive" } }
+        },
+        "tolerance": { "type": "number", "minimum": 0 },
+        "render": {
+          "type": "object", "additionalProperties": false,
+          "properties": { "aspect": { "$ref": "#/$defs/positive" } }
+        },
+        "approvals": {
+          "type": "object", "additionalProperties": false,
+          "properties": { "stage1": { "$ref": "#/$defs/approval" }, "stage2": { "$ref": "#/$defs/approval" } }
+        }
+      }
+    },
+    "ref": {
+      "type": "object", "additionalProperties": false, "required": ["id", "path", "kind", "trust", "dims"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "path": { "$ref": "#/$defs/path" },
+        "source": { "type": "string" },
+        "kind": { "enum": ["background_art", "film_frame", "concept_design", "panel", "photo", "ai_generated", "paintover", "text"] },
+        "trust": { "enum": ["canon", "secondary", "mood", "approved"] },
+        "approval": { "$ref": "#/$defs/approval" },
+        "origin": {
+          "type": "object", "additionalProperties": false, "required": ["board", "round"],
+          "properties": { "board": { "$ref": "#/$defs/id" }, "round": { "type": "integer", "minimum": 1 } }
+        },
+        "dims": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "items": { "enum": ["form", "space", "scale", "composition", "value", "palette", "depth", "light", "farVocabulary"] }
+        },
+        "note": { "type": "string" }
+      }
+    },
+    "terrain": {
+      "type": "object", "additionalProperties": false, "required": ["base", "bedrock"],
+      "properties": {
+        "base": {
+          "type": "object", "required": ["kind"],
+          "properties": { "kind": { "enum": ["none", "plane", "heightfield"] } },
+          "allOf": [
+            { "if": { "properties": { "kind": { "const": "none" } } }, "then": {
+              "additionalProperties": false,
+              "properties": { "kind": true } } },
+            { "if": { "properties": { "kind": { "const": "plane" } } }, "then": {
+              "additionalProperties": false, "required": ["elevation"],
+              "properties": { "kind": true, "elevation": { "type": "number" } } } },
+            { "if": { "properties": { "kind": { "const": "heightfield" } } }, "then": {
+              "additionalProperties": false, "required": ["image", "origin", "size", "heightRange"],
+              "properties": {
+                "kind": true,
+                "image": { "$ref": "#/$defs/path" },
+                "origin": { "$ref": "#/$defs/vec2" },
+                "size": { "type": "array", "items": { "$ref": "#/$defs/positive" }, "minItems": 2, "maxItems": 2 },
+                "heightRange": { "$ref": "#/$defs/vec2" }
+              } } }
+          ]
+        },
+        "bedrock": { "type": "number" }
+      }
+    },
+    "primitive": {
+      "type": "object", "additionalProperties": false, "required": ["kind", "shape", "dims"],
+      "properties": {
+        "kind": { "const": "primitive" },
+        "shape": { "enum": ["frustum", "cylinder", "box", "sphere", "capsule"] },
+        "dims": { "type": "object" }
+      },
+      "allOf": [
+        { "if": { "properties": { "shape": { "const": "frustum" } } }, "then": { "properties": { "dims": {
+          "type": "object", "additionalProperties": false, "required": ["radiusBottom", "radiusTop", "height"],
+          "properties": { "radiusBottom": { "type": "number", "minimum": 0 }, "radiusTop": { "type": "number", "minimum": 0 }, "height": { "$ref": "#/$defs/positive" } } } } } },
+        { "if": { "properties": { "shape": { "enum": ["cylinder", "capsule"] } } }, "then": { "properties": { "dims": {
+          "type": "object", "additionalProperties": false, "required": ["radius", "height"],
+          "properties": { "radius": { "$ref": "#/$defs/positive" }, "height": { "$ref": "#/$defs/positive" } } } } } },
+        { "if": { "properties": { "shape": { "const": "box" } } }, "then": { "properties": { "dims": {
+          "type": "object", "additionalProperties": false, "required": ["x", "y", "z"],
+          "properties": { "x": { "$ref": "#/$defs/positive" }, "y": { "$ref": "#/$defs/positive" }, "z": { "$ref": "#/$defs/positive" } } } } } },
+        { "if": { "properties": { "shape": { "const": "sphere" } } }, "then": { "properties": { "dims": {
+          "type": "object", "additionalProperties": false, "required": ["radius"],
+          "properties": { "radius": { "$ref": "#/$defs/positive" } } } } } }
+      ]
+    },
+    "mesh": {
+      "type": "object", "additionalProperties": false, "required": ["kind", "path"],
+      "properties": {
+        "kind": { "const": "mesh" },
+        "path": { "type": "string", "pattern": "\\.([gG][lL][bB]|[gG][lL][tT][fF]|[oO][bB][jJ])$" }
+      }
+    },
+    "proxy": { "oneOf": [{ "$ref": "#/$defs/primitive" }, { "$ref": "#/$defs/mesh" }] },
+    "template": {
+      "type": "object", "additionalProperties": false, "required": ["id", "name", "parts"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "name": { "type": "string" },
+        "parts": {
+          "type": "array", "minItems": 1,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["id", "proxy"],
+            "properties": {
+              "id": { "$ref": "#/$defs/id" },
+              "proxy": { "$ref": "#/$defs/proxy" },
+              "position": { "$ref": "#/$defs/vec3" },
+              "rotationDeg": { "$ref": "#/$defs/vec3" }
+            }
+          }
+        },
+        "expectedHeight": { "$ref": "#/$defs/range" },
+        "refs": { "$ref": "#/$defs/idList" }
+      }
+    },
+    "form": {
+      "type": "object", "additionalProperties": false, "required": ["id", "name", "role", "depthBand", "transform", "anchor"],
+      "oneOf": [{ "required": ["template"] }, { "required": ["proxy"] }],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "name": { "type": "string" },
+        "role": { "enum": ["hero", "structure", "landmark", "filler", "backdrop"] },
+        "depthBand": { "$ref": "#/$defs/depthBand" },
+        "nav": { "$ref": "#/$defs/nav" },
+        "template": { "$ref": "#/$defs/id" },
+        "proxy": { "$ref": "#/$defs/proxy" },
+        "transform": {
+          "type": "object", "additionalProperties": false, "required": ["position"],
+          "properties": {
+            "position": { "$ref": "#/$defs/vec3" },
+            "rotationDeg": { "$ref": "#/$defs/vec3" },
+            "scale": { "oneOf": [{ "$ref": "#/$defs/positive" }, { "type": "array", "items": { "$ref": "#/$defs/positive" }, "minItems": 3, "maxItems": 3 }] }
+          }
+        },
+        "anchor": {
+          "type": "object", "additionalProperties": false, "required": ["to", "mode"],
+          "properties": { "to": { "$ref": "#/$defs/id" }, "mode": { "enum": ["rest", "embed", "hang"] } }
+        },
+        "expectedHeight": { "$ref": "#/$defs/range" },
+        "refs": { "$ref": "#/$defs/idList" },
+        "designFill": { "$ref": "#/$defs/designFill" },
+        "note": { "type": "string" }
+      }
+    },
+    "colony": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "name", "templates", "region", "count", "minSpacing", "scaleRange", "anchor", "depthBand", "seed"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "name": { "type": "string" },
+        "templates": {
+          "type": "array", "minItems": 1,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["id", "weight"],
+            "properties": { "id": { "$ref": "#/$defs/id" }, "weight": { "$ref": "#/$defs/positive" } }
+          }
+        },
+        "region": { "type": "array", "minItems": 3, "items": { "$ref": "#/$defs/vec2" } },
+        "count": { "type": "integer", "minimum": 1 },
+        "minSpacing": { "$ref": "#/$defs/positive" },
+        "scaleRange": { "type": "array", "items": { "$ref": "#/$defs/positive" }, "minItems": 2, "maxItems": 2 },
+        "anchor": {
+          "type": "object", "additionalProperties": false, "required": ["to"],
+          "properties": { "to": { "enum": ["terrain", "bedrock"] }, "mode": { "const": "rest" } }
+        },
+        "states": {
+          "type": "array", "minItems": 1,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["id", "weight", "waterLevel"],
+            "properties": { "id": { "$ref": "#/$defs/id" }, "weight": { "$ref": "#/$defs/positive" }, "waterLevel": { "type": "number", "minimum": 0, "maximum": 1 } }
+          }
+        },
+        "depthBand": { "$ref": "#/$defs/depthBand" },
+        "nav": { "$ref": "#/$defs/nav" },
+        "seed": { "type": "integer" },
+        "refs": { "$ref": "#/$defs/idList" },
+        "designFill": { "$ref": "#/$defs/designFill" },
+        "note": { "type": "string" }
+      }
+    },
+    "water": {
+      "type": "object", "additionalProperties": false, "required": ["id", "name", "kind"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "name": { "type": "string" },
+        "kind": { "enum": ["pool", "fall"] },
+        "host": { "$ref": "#/$defs/id" },
+        "level": { "type": "number" },
+        "from": { "$ref": "#/$defs/id" },
+        "lip": { "$ref": "#/$defs/vec3" },
+        "to": { "$ref": "#/$defs/id" },
+        "refs": { "$ref": "#/$defs/idList" },
+        "designFill": { "$ref": "#/$defs/designFill" }
+      },
+      "allOf": [
+        { "if": { "properties": { "kind": { "const": "pool" } } }, "then": { "required": ["host", "level"] } },
+        { "if": { "properties": { "kind": { "const": "fall" } } }, "then": { "required": ["from", "lip", "to"] } }
+      ]
+    },
+    "camera": {
+      "type": "object", "additionalProperties": false, "required": ["id", "name", "role", "position", "target", "fovDeg", "subjects"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "name": { "type": "string" },
+        "role": { "enum": ["overview", "mid", "close", "top", "bottom", "player"] },
+        "position": { "$ref": "#/$defs/vec3" },
+        "target": { "$ref": "#/$defs/vec3" },
+        "fovDeg": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 180 },
+        "subjects": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/id" } },
+        "minVisible": { "type": "number", "minimum": 0, "maximum": 1 },
+        "stage1Render": { "$ref": "#/$defs/path" },
+        "stage1ZoneRender": { "$ref": "#/$defs/path" },
+        "stage2Paintover": { "$ref": "#/$defs/path" }
+      }
+    },
+    "navigation": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "character": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "maxSlopeDeg": { "type": "number", "exclusiveMinimum": 0, "maximum": 90 },
+            "stepHeight": { "$ref": "#/$defs/nonNegative" },
+            "safeFall": { "$ref": "#/$defs/nonNegative" },
+            "jumpDistance": { "$ref": "#/$defs/nonNegative" },
+            "jumpHeight": { "$ref": "#/$defs/nonNegative" }
+          }
+        },
+        "spawn": { "$ref": "#/$defs/vec3" },
+        "cellSize": { "$ref": "#/$defs/positive" },
+        "zones": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["id", "kind", "region"],
+            "properties": {
+              "id": { "$ref": "#/$defs/id" },
+              "kind": { "enum": ["walkable", "blocked"] },
+              "region": { "type": "array", "minItems": 3, "items": { "$ref": "#/$defs/vec2" } },
+              "note": { "type": "string" }
+            }
+          }
+        },
+        "zoneMap": { "$ref": "#/$defs/path" }
+      }
+    },
+    "atmosphereDim": {
+      "type": "object", "required": ["decision"],
+      "properties": {
+        "decision": { "type": "string", "minLength": 1 },
+        "refs": { "$ref": "#/$defs/idList" },
+        "assumption": { "$ref": "#/$defs/id" }
+      }
+    },
+    "atmosphere": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "value": { "$ref": "#/$defs/atmosphereDim", "unevaluatedProperties": false },
+        "palette": {
+          "$ref": "#/$defs/atmosphereDim", "unevaluatedProperties": false,
+          "properties": { "colors": { "type": "array", "items": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" } } }
+        },
+        "depth": { "$ref": "#/$defs/atmosphereDim", "unevaluatedProperties": false },
+        "light": {
+          "$ref": "#/$defs/atmosphereDim", "unevaluatedProperties": false,
+          "properties": {
+            "sources": {
+              "type": "array",
+              "items": {
+                "type": "object", "additionalProperties": false, "required": ["kind"],
+                "properties": { "kind": { "type": "string", "minLength": 1 }, "note": { "type": "string" } }
+              }
+            }
+          }
+        },
+        "farVocabulary": { "$ref": "#/$defs/atmosphereDim", "unevaluatedProperties": false }
+      }
+    },
+    "assumption": {
+      "type": "object", "additionalProperties": false, "required": ["id", "text", "stage", "status"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "text": { "type": "string", "minLength": 1 },
+        "stage": { "$ref": "#/$defs/stage" },
+        "status": { "enum": ["open", "confirmed", "rejected"] },
+        "targets": { "$ref": "#/$defs/idList" }
+      }
+    },
+    "reviewNote": {
+      "type": "object", "additionalProperties": false, "required": ["id", "text", "stage", "status"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "text": { "type": "string", "minLength": 1 },
+        "stage": { "$ref": "#/$defs/stage" },
+        "status": { "enum": ["open", "resolved"] },
+        "targetId": { "$ref": "#/$defs/id" }
+      }
+    },
+    "asset": {
+      "type": "object", "additionalProperties": false, "required": ["id", "name", "category", "origin", "status"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "name": { "type": "string", "minLength": 1 },
+        "category": { "enum": ["structure", "prop", "kit", "scatter", "decal", "material", "vfx", "lighting"] },
+        "origin": { "enum": ["structure", "analysis"] },
+        "structureOf": { "$ref": "#/$defs/id" },
+        "status": { "enum": ["proposed", "confirmed", "rejected"] },
+        "description": { "type": "string" },
+        "repeat": { "enum": ["single", "few", "many"] },
+        "appearsIn": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["camera"],
+            "properties": { "camera": { "$ref": "#/$defs/id" }, "note": { "type": "string" } }
+          }
+        },
+        "attachTo": { "$ref": "#/$defs/idList" },
+        "designs": { "type": "array", "items": { "$ref": "#/$defs/path" } },
+        "files": { "type": "array", "items": { "$ref": "#/$defs/path" } }
+      }
+    }
+  }
+}

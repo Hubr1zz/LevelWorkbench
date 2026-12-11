@@ -1,0 +1,367 @@
+{
+  "navigation": {
+    "character": {
+      "maxSlopeDeg": 45,
+      "stepHeight": 0.5,
+      "safeFall": 6.0,
+      "jumpDistance": 4.0,
+      "jumpHeight": 1.2
+    },
+    "spawn": [
+      -6.553,
+      4.589,
+      13.0
+    ],
+    "zoneMap": "renders/stage1/zone_map.png"
+  },
+  "terrain": {
+    "base": {
+      "kind": "none"
+    },
+    "bedrock": -50
+  },
+  "forms": [
+    {
+      "id": "f_hero",
+      "name": "主杯株",
+      "role": "hero",
+      "depthBand": "fore",
+      "template": "tpl_cup_tall",
+      "transform": {
+        "position": [
+          0,
+          0,
+          -50
+        ],
+        "scale": 1.3
+      },
+      "anchor": {
+        "to": "bedrock",
+        "mode": "rest"
+      },
+      "refs": [
+        "r_cup_design"
+      ],
+      "expectedHeight": [
+        90,
+        110
+      ]
+    },
+    {
+      "id": "f_side_1",
+      "name": "侧杯 1",
+      "role": "landmark",
+      "depthBand": "fore",
+      "nav": "walkable",
+      "template": "tpl_side_cup",
+      "transform": {
+        "position": [
+          -3.107,
+          5.382,
+          10.0
+        ]
+      },
+      "anchor": {
+        "to": "f_hero",
+        "mode": "embed"
+      },
+      "refs": [
+        "r_cup_design",
+        "r_descent_panel"
+      ]
+    },
+    {
+      "id": "f_side_2",
+      "name": "侧杯 2",
+      "role": "landmark",
+      "depthBand": "fore",
+      "nav": "walkable",
+      "template": "tpl_side_cup",
+      "transform": {
+        "position": [
+          -6.187,
+          1.091,
+          6.8
+        ]
+      },
+      "anchor": {
+        "to": "f_hero",
+        "mode": "embed"
+      },
+      "refs": [
+        "r_cup_design",
+        "r_descent_panel"
+      ]
+    },
+    {
+      "id": "f_side_3",
+      "name": "侧杯 3",
+      "role": "landmark",
+      "depthBand": "fore",
+      "nav": "walkable",
+      "template": "tpl_side_cup",
+      "transform": {
+        "position": [
+          -4.865,
+          -4.083,
+          3.6
+        ]
+      },
+      "anchor": {
+        "to": "f_hero",
+        "mode": "embed"
+      },
+      "refs": [
+        "r_cup_design",
+        "r_descent_panel"
+      ]
+    },
+    {
+      "id": "f_lower",
+      "name": "下方矮杯",
+      "role": "structure",
+      "depthBand": "mid",
+      "template": "tpl_cup_squat",
+      "transform": {
+        "position": [
+          30,
+          -10,
+          -50
+        ]
+      },
+      "anchor": {
+        "to": "bedrock",
+        "mode": "rest"
+      },
+      "refs": [
+        "r_cup_design"
+      ]
+    }
+  ],
+  "colonies": [
+    {
+      "id": "c_mid",
+      "name": "中景群落",
+      "templates": [
+        {
+          "id": "tpl_cup_tall",
+          "weight": 1
+        },
+        {
+          "id": "tpl_cup_squat",
+          "weight": 2
+        }
+      ],
+      "region": [
+        [
+          -120,
+          40
+        ],
+        [
+          120,
+          40
+        ],
+        [
+          120,
+          110
+        ],
+        [
+          -120,
+          110
+        ]
+      ],
+      "count": 8,
+      "minSpacing": 35,
+      "scaleRange": [
+        0.8,
+        1.2
+      ],
+      "anchor": {
+        "to": "bedrock"
+      },
+      "states": [
+        {
+          "id": "full",
+          "weight": 0.7,
+          "waterLevel": 1
+        },
+        {
+          "id": "half",
+          "weight": 0.2,
+          "waterLevel": 0.5
+        },
+        {
+          "id": "dry",
+          "weight": 0.1,
+          "waterLevel": 0
+        }
+      ],
+      "depthBand": "mid",
+      "seed": 11,
+      "designFill": {
+        "assumption": "a_mid_layout"
+      }
+    },
+    {
+      "id": "c_far",
+      "name": "远景群落",
+      "templates": [
+        {
+          "id": "tpl_cup_tall",
+          "weight": 2
+        },
+        {
+          "id": "tpl_cup_squat",
+          "weight": 3
+        }
+      ],
+      "region": [
+        [
+          -300,
+          150
+        ],
+        [
+          300,
+          150
+        ],
+        [
+          300,
+          400
+        ],
+        [
+          -300,
+          400
+        ]
+      ],
+      "count": 40,
+      "minSpacing": 30,
+      "scaleRange": [
+        0.8,
+        1.6
+      ],
+      "anchor": {
+        "to": "bedrock"
+      },
+      "states": [
+        {
+          "id": "full",
+          "weight": 0.7,
+          "waterLevel": 1
+        },
+        {
+          "id": "half",
+          "weight": 0.2,
+          "waterLevel": 0.5
+        },
+        {
+          "id": "dry",
+          "weight": 0.1,
+          "waterLevel": 0
+        }
+      ],
+      "depthBand": "far",
+      "nav": "vista",
+      "seed": 7,
+      "designFill": {
+        "assumption": "a_far_density"
+      }
+    }
+  ],
+  "water": [
+    {
+      "id": "w_hero_pool",
+      "name": "主杯水面",
+      "kind": "pool",
+      "host": "f_hero",
+      "level": 51.1
+    },
+    {
+      "id": "w_lower_pool",
+      "name": "下杯水面",
+      "kind": "pool",
+      "host": "f_lower",
+      "level": -3.3
+    },
+    {
+      "id": "w_fall_main",
+      "name": "主溢流",
+      "kind": "fall",
+      "from": "w_hero_pool",
+      "lip": [
+        11.899,
+        -20.149,
+        51.1
+      ],
+      "to": "w_lower_pool"
+    }
+  ],
+  "cameras": [
+    {
+      "id": "cam_overview",
+      "name": "总览",
+      "role": "overview",
+      "position": [
+        0,
+        -200,
+        90
+      ],
+      "target": [
+        0,
+        150,
+        0
+      ],
+      "fovDeg": 60,
+      "subjects": [
+        "f_hero",
+        "c_mid",
+        "c_far"
+      ],
+      "stage1Render": "renders/stage1/cam_overview_clay.png",
+      "stage1ZoneRender": "renders/stage1/cam_overview_zones.png"
+    },
+    {
+      "id": "cam_rim",
+      "name": "杯缘近景",
+      "role": "close",
+      "position": [
+        16.06,
+        -22.936,
+        60
+      ],
+      "target": [
+        21,
+        -15,
+        24
+      ],
+      "fovDeg": 70,
+      "subjects": [
+        "w_fall_main",
+        "f_lower"
+      ],
+      "stage1Render": "renders/stage1/cam_rim_clay.png",
+      "stage1ZoneRender": "renders/stage1/cam_rim_zones.png"
+    },
+    {
+      "id": "cam_below",
+      "name": "仰视",
+      "role": "bottom",
+      "position": [
+        -25.712,
+        30.642,
+        -25
+      ],
+      "target": [
+        -3,
+        4,
+        10
+      ],
+      "fovDeg": 80,
+      "subjects": [
+        "f_hero",
+        "f_side_1"
+      ],
+      "stage1Render": "renders/stage1/cam_below_clay.png",
+      "stage1ZoneRender": "renders/stage1/cam_below_zones.png"
+    }
+  ]
+}

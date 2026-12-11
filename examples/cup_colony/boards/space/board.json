@@ -1,0 +1,66 @@
+{
+  "schemaVersion": 1,
+  "id": "space",
+  "kind": "space",
+  "status": "reviewing",
+  "brief": {
+    "text": "主杯株居中偏左，三只侧杯沿杯干逐级下降，下方矮杯承接溢流；按 cam_overview 与 cam_below 构图",
+    "images": []
+  },
+  "rounds": [
+    {
+      "index": 1,
+      "prompt": "Create a grayscale spatial layout reference for a 3D blockout. Use cam_overview_clay.png as the composition plate. Match its camera angle, framing, perspective, and depth order. Broad, partially cropped cup rims frame the lower foreground on both sides. Keep the dominant cup plant in the middle ground near the center, slightly left, retaining its position from the plate. Give its open cup a clearly readable rim about 14 meters in diameter. Three smaller side cups attach to the same stalk at successively lower heights. Use cam_below_clay.png only to understand how the side cups join the stalk. Place a single 1.4-meter-tall human silhouette standing on the first, highest side cup, with its feet visibly touching the rim and a contrasting value behind it. The main cup opening spans about ten standing human heights in world space. Show a simple stream of overflow passing from a high rim into the squat cup below, with the spill edge and receiving opening both visible. Repeat staggered cup crowns at varied heights in the distance, preserving the skyline of the overview plate. Separate foreground, middle ground, and background with distinct grayscale values under neutral, even lighting. Keep silhouettes crisp at every distance. Omit color, fog, volumetric light, depth-of-field blur, grain, and brush texture.",
+      "inputs": [
+        "renders/stage1/cam_overview_clay.png",
+        "renders/stage1/cam_below_clay.png"
+      ],
+      "summary": "总览画面以前景两侧的大杯缘框住中景居中偏左的主杯株，直径约 14 米的主杯下有三只沿干逐级下降的侧杯，侧杯 1 上站着 1.4 米高的人物，下方矮杯承接溢流，远景由高低错落的杯冠延伸纵深。",
+      "candidates": [
+        {
+          "path": "boards/space/gen/r01_c2.png"
+        },
+        {
+          "path": "boards/space/gen/r01_c1.png"
+        },
+        {
+          "path": "boards/space/gen/r01_c3.png"
+        },
+        {
+          "path": "boards/space/gen/r01_c4.png"
+        }
+      ],
+      "picks": [],
+      "camera": "cam_overview"
+    }
+  ],
+  "confirmed": [],
+  "discussion": [
+    {
+      "role": "user",
+      "text": "巨大的杯状植物群落，主杯株在左侧，侧杯沿杯干逐级下降。用总览机位构图，人物比例尺放在侧杯 1 上。"
+    },
+    {
+      "role": "agent",
+      "text": "用图 1 的总览机位定构图，保留前景两侧的大杯缘、中景主杯株和远景高低错落的杯冠。图 3 只参考侧杯与杯干的连接形体。1.4 米高的人物剪影放在侧杯 1 上。还差一个尺度：主杯的杯口直径大约相当于几个角色身高？"
+    },
+    {
+      "role": "user",
+      "text": "主杯杯口直径大约 10 个角色身高。"
+    },
+    {
+      "role": "agent",
+      "text": "按图 1 的总览机位构图，图 3 用于参考侧杯与主干的连接形体。主杯杯口直径约 14 米，相当于 10 个角色身高。侧杯 1 的杯缘上放一个 1.4 米高的人物剪影，让这组尺度关系一眼可读。"
+    }
+  ],
+  "proposal": {
+    "ready": true,
+    "summary": "总览画面以前景两侧的大杯缘框住中景居中偏左的主杯株，直径约 14 米的主杯下有三只沿干逐级下降的侧杯，侧杯 1 上站着 1.4 米高的人物，下方矮杯承接溢流，远景由高低错落的杯冠延伸纵深。",
+    "prompt": "Create a grayscale spatial layout reference for a 3D blockout. Use cam_overview_clay.png as the composition plate. Match its camera angle, framing, perspective, and depth order. Broad, partially cropped cup rims frame the lower foreground on both sides. Keep the dominant cup plant in the middle ground near the center, slightly left, retaining its position from the plate. Give its open cup a clearly readable rim about 14 meters in diameter. Three smaller side cups attach to the same stalk at successively lower heights. Use cam_below_clay.png only to understand how the side cups join the stalk. Place a single 1.4-meter-tall human silhouette standing on the first, highest side cup, with its feet visibly touching the rim and a contrasting value behind it. The main cup opening spans about ten standing human heights in world space. Show a simple stream of overflow passing from a high rim into the squat cup below, with the spill edge and receiving opening both visible. Repeat staggered cup crowns at varied heights in the distance, preserving the skyline of the overview plate. Separate foreground, middle ground, and background with distinct grayscale values under neutral, even lighting. Keep silhouettes crisp at every distance. Omit color, fog, volumetric light, depth-of-field blur, grain, and brush texture.",
+    "camera": "cam_overview",
+    "inputs": [
+      "renders/stage1/cam_overview_clay.png",
+      "renders/stage1/cam_below_clay.png"
+    ]
+  }
+}

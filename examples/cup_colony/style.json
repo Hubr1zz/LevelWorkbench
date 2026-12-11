@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 0,
+  "id": "style_misty_stylized",
+  "name": "雾谷风格化",
+  "formLanguage": {
+    "silhouetteExaggeration": "medium",
+    "bevel": "soft",
+    "detailDensity": "medium",
+    "notes": "主体轮廓清晰、边缘柔和，细节集中在杯缘与根部"
+  },
+  "shadingLanguage": {
+    "model": "stylized_pbr",
+    "outline": "none",
+    "textureFrequency": "medium",
+    "paletteConstraints": "冷灰蓝主调，水体为唯一高饱和色",
+    "notes": ""
+  }
+}

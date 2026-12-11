@@ -1,0 +1,36 @@
+{
+  "mode": "reach",
+  "counts": {
+    "walkable": 302,
+    "unreachable": 13468,
+    "water": 3220,
+    "blocked": 18792
+  },
+  "spawn_ok": true,
+  "walkable_checks": [
+    {
+      "id": "f_side_1",
+      "standable": 111,
+      "reached": 111
+    },
+    {
+      "id": "f_side_2",
+      "standable": 96,
+      "reached": 96
+    },
+    {
+      "id": "f_side_3",
+      "standable": 95,
+      "reached": 95
+    }
+  ],
+  "outputs": [
+    "G:\\Personal Projects\\ArtPipeline\\examples\\cup_colony\\renders\\stage1\\cam_overview_clay.png",
+    "G:\\Personal Projects\\ArtPipeline\\examples\\cup_colony\\renders\\stage1\\cam_rim_clay.png",
+    "G:\\Personal Projects\\ArtPipeline\\examples\\cup_colony\\renders\\stage1\\cam_below_clay.png",
+    "G:\\Personal Projects\\ArtPipeline\\examples\\cup_colony\\renders\\stage1\\cam_overview_zones.png",
+    "G:\\Personal Projects\\ArtPipeline\\examples\\cup_colony\\renders\\stage1\\cam_rim_zones.png",
+    "G:\\Personal Projects\\ArtPipeline\\examples\\cup_colony\\renders\\stage1\\cam_below_zones.png",
+    "G:\\Personal Projects\\ArtPipeline\\examples\\cup_colony\\renders\\stage1\\zone_map.png"
+  ]
+}

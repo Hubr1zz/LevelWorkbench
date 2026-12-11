@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ArtPipeline 工作台</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="scene-name" id="sceneName"></div>
+  <nav class="stepper" id="stepper"></nav>
+  <div class="run-state">
+    <span class="err" id="runErr"></span>
+    <span class="meta" id="runState"></span>
+    <button id="runBtn" title="运行数据层、几何层与当前阶段门槛（Ctrl+Enter）">校验</button>
+  </div>
+</header>
+
+<div class="main" id="main">
+  <!-- 左栏：本阶段清单（含参考看板） -->
+  <aside class="side left">
+    <div class="side-head">
+      <div class="side-head-title" id="todoHead"></div>
+      <button class="ghost side-toggle" data-toggle="left" title="折叠 / 展开"><span class="side-collapse">«</span><span class="side-expand">»</span></button>
+    </div>
+    <div class="side-body" id="todoPanel"></div>
+    <div class="side-rail" id="leftRail"></div>
+  </aside>
+
+  <!-- 中栏 -->
+  <main class="center">
+    <!-- 机位 / 俯视 -->
+    <section id="viewer" class="view-section">
+      <div class="viewbar">
+        <div class="seg" id="viewSeg"><button class="on" data-view="cam">机位</button><button data-view="map">俯视分区</button></div>
+        <div class="seg" id="layerSeg"><button data-layer="clay">灰模</button><button class="on" data-layer="zones">分区</button><button data-layer="paintover" id="paintoverLayer">Paintover</button></div>
+        <label class="meta" id="compareLabel" style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="compare"> 对比灰模</label>
+        <div class="spacer"></div>
+        <span class="meta" id="camMeta"></span>
+      </div>
+      <div class="stale-line hidden" id="staleLine"><span>图早于场景的最新修改</span><button data-render>重新出图</button><span class="err" id="staleErr"></span></div>
+      <div class="frame-wrap"><div class="frame" id="frame">
+        <img id="imgA" alt="">
+        <img id="imgB" class="wipe-b hidden" alt="">
+        <div class="wipe-line hidden" id="wipe" data-wipe="wipe" style="left:50%"></div>
+        <span class="tag hidden" id="tagA" style="left:8px">灰模</span>
+        <span class="tag hidden" id="tagB" style="right:8px">分区</span>
+        <div class="frame-empty hidden" id="frameEmpty"><div id="frameEmptyBody"></div><span class="err"></span></div>
+      </div>
+      <div class="legend" id="legend">
+        <span><i style="background:var(--zone-walk)"></i>可行走</span>
+        <span><i style="background:var(--zone-unreach)"></i>可站但到不了</span>
+        <span><i style="background:var(--zone-block)"></i>阻挡</span>
+        <span><i style="background:var(--zone-water)"></i>水体</span>
+        <span><i style="background:var(--zone-vista)"></i>远景</span>
+        <span><i style="background:var(--zone-decor)"></i>装饰</span>
+        <span><i style="background:var(--zone-spawn)"></i>出生点</span>
+      </div></div>
+      <div class="filmstrip" id="filmstrip"></div>
+    </section>
+
+    <!-- 看板 -->
+    <section id="boardView" class="view-section hidden">
+      <div class="viewbar">
+        <button class="ghost" id="backBtn">← 返回机位</button>
+        <h2 class="section-title" style="margin:0" id="boardTitle"></h2>
+        <div class="board-steps" id="boardSteps"></div>
+        <div class="spacer"></div>
+        <div class="seg" id="boardTabs"><button data-board-tab="chat">讨论</button><button data-board-tab="pick" id="pickTab">挑图</button></div>
+        <span class="err" id="boardErr"></span>
+      </div>
+
+      <!-- 讨论布局 -->
+      <div class="board-pane" id="chatPane">
+        <div id="chatLog" class="chat-log"></div>
+        <div id="roundStrip"></div>
+      </div>
+
+      <!-- 挑图布局 -->
+      <div class="board-pane hidden" id="pickPane">
+        <div class="pick-head" id="pickHead"></div>
+        <div class="pick-scroll" id="pickGrid">
+          <div id="rounds"></div>
+          <section id="gallery-yours">
+            <div class="section-title">你的图</div>
+            <div class="drop" id="drop">把图片拖到这里，或 <button class="link" data-pick>选择文件</button><div class="meta" id="dropMeta">可直接确认为参考，也可作为生成时的输入</div></div>
+            <div class="cards" id="images"></div>
+          </section>
+          <div id="confirmedRefs"></div>
+        </div>
+        <div class="focus-view hidden" id="focusView"></div>
+        <div class="drawer" id="drawer"></div>
+      </div>
+
+      <!-- 输入框在两种布局里共用，不随重绘重建 -->
+      <div class="chat">
+        <div class="chat-send"><textarea id="chatInput" rows="2" placeholder="说说你想要什么，或回答 agent 的问题"></textarea><div class="chat-send-side"><button id="sendBtn" title="Ctrl+Enter">发送</button></div></div>
+        <div id="jobLine" class="meta"></div>
+        <span class="err" id="chatErr"></span>
+      </div>
+    </section>
+  </main>
+
+  <!-- 右栏：可活动区域 / 看板上下文 -->
+  <aside class="side right">
+    <div class="side-head">
+      <div class="side-head-title"><h2 class="section-title" id="rightTitle">可活动区域</h2></div>
+      <button class="ghost side-toggle" data-toggle="right" title="折叠 / 展开"><span class="side-collapse">»</span><span class="side-expand">«</span></button>
+    </div>
+    <div class="side-body">
+      <div class="nav-panel" id="navSection"><div id="navPanel"></div><span class="err"></span></div>
+      <div class="hidden" id="boardContext">
+        <div class="brief-block" id="briefRow">
+          <div class="section-title">画面描述</div>
+          <textarea id="brief" rows="4" placeholder="你想要的画面：主体、层次、尺度、要避免的效果……"></textarea>
+          <div class="meta">每轮都会和下面的图一起发给 agent <span class="muted" id="briefSaved"></span></div>
+          <span class="err" id="briefErr"></span>
+          <div class="base-cams hidden" id="baseCams"></div>
+          <div class="section-title gap-top">发给 agent 的图</div>
+          <div class="thumbs" id="briefThumbs"></div>
+          <div class="meta hidden" id="inputCamsMeta">右侧的图由工作台自动附上（悬停看说明）</div>
+          <input type="file" id="fileInput" accept=".png,.jpg,.jpeg,.webp" multiple class="hidden">
+          <input type="file" id="assetFileInput" multiple hidden>
+          <span class="err" id="uploadErr"></span>
+        </div>
+        <div id="proposal"></div>
+      </div>
+      <div class="hidden" id="confirmSlot"></div>
+    </div>
+  </aside>
+</div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>
