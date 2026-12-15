@@ -101,6 +101,48 @@ def create_app(scene_path, blender, agent=None):
     @app.post("/api/boards/{board_id}/revise")
     def post_board_revise(board_id: str, body: dict = Body(...)): return bench.revise(board_id, body.get("comment"))
 
+    @app.get("/api/level")
+    def get_level(): return bench.level.payload()
+
+    @app.post("/api/level/preview")
+    def post_level_preview(body: dict = Body(...)): return bench.level.preview(body)
+
+    @app.post("/api/level/bootstrap")
+    def post_level_bootstrap(): return bench.level.bootstrap()
+
+    @app.post("/api/level/generate")
+    def post_level_generate(body: dict = Body(...)): return bench.level.generate(body)
+
+    @app.post("/api/level/generate/stop")
+    def post_level_generate_stop(): return bench.level.stop_batch()
+
+    @app.get("/api/level/batch")
+    def get_level_batch(): return bench.level.batch()
+
+    @app.post("/api/level/edits")
+    def post_level_edit(body: dict = Body(...)): return bench.level.create(body)
+
+    @app.get("/api/level/edits/{edit_id}")
+    def get_level_edit(edit_id: str): return bench.level.get(edit_id)
+
+    @app.post("/api/level/edits/{edit_id}/run")
+    def post_level_edit_run(edit_id: str): return bench.level.run(edit_id)
+
+    @app.post("/api/level/edits/{edit_id}/review")
+    def post_level_edit_review(edit_id: str): return bench.level.review(edit_id)
+
+    @app.post("/api/level/edits/{edit_id}/unlock")
+    def post_level_edit_unlock(edit_id: str, body: dict = Body(...)): return bench.level.unlock(edit_id, body)
+
+    @app.post("/api/level/edits/{edit_id}/accept")
+    def post_level_edit_accept(edit_id: str): return bench.level.accept(edit_id)
+
+    @app.post("/api/level/edits/{edit_id}/reject")
+    def post_level_edit_reject(edit_id: str): return bench.level.reject(edit_id)
+
+    @app.post("/api/level/edits/{edit_id}/undo")
+    def post_level_edit_undo(edit_id: str): return bench.level.undo(edit_id)
+
     @app.get("/files/{relative:path}")
     def get_file(relative: str):
         path = bench.file_path(relative)

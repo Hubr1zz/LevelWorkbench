@@ -2,14 +2,18 @@
 import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 
 ASK_TIMEOUT = 240
 GENERATE_TIMEOUT = 420
+EDIT_TIMEOUT = 1800
+AGENT_LOG = "agent.log"
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
 STDERR_TAIL_LINES = 5
 IGNORED_STDERR = "rmcp"
+ANSI_CODES = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 class AgentError(Exception):
@@ -27,6 +31,10 @@ class BoardAgent:
         """返回 workdir 内生成图片的绝对路径。"""
         raise NotImplementedError
 
+    def edit(self, prompt, workdir, images=()):
+        """在 workdir 内自主完成修改：可读写其中的文件、运行命令；过程输出写入 workdir/agent.log。images 为随指令附上的图片绝对路径。"""
+        raise NotImplementedError
+
 
 def _kill_tree(process):
     if os.name != "nt":
@@ -35,29 +43,43 @@ def _kill_tree(process):
     subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
 
 
+def plain_text(text): return ANSI_CODES.sub("", text)
+
+
 def _stderr_tail(stderr):
-    lines = [line.strip() for line in stderr.decode("utf-8", "replace").splitlines() if line.strip() and IGNORED_STDERR not in line]
-    return "\n".join(lines[-STDERR_TAIL_LINES:])
+    """错误输出末尾几行：去掉终端颜色码与重复行。"""
+    lines = [line.strip() for line in plain_text(stderr.decode("utf-8", "replace")).splitlines() if line.strip() and IGNORED_STDERR not in line]
+    return "\n".join(list(dict.fromkeys(lines))[-STDERR_TAIL_LINES:])
 
 
 class CodexAgent(BoardAgent):
     name = "Codex"
 
-    def __init__(self, executable): self.executable = executable
+    def __init__(self, executable, model=None):
+        self.executable = executable
+        self.model = model or os.environ.get("ARTPIPELINE_CODEX_MODEL")
 
-    def _run(self, options, prompt, images, workdir, timeout):
-        """提示词走 stdin（不传 PROMPT 参数时 codex 从 stdin 读取）；-i 放最后，避免多值参数吞掉其他参数。"""
+    def _run(self, options, prompt, images, workdir, timeout, log=None):
+        """提示词走 stdin（不传 PROMPT 参数时 codex 从 stdin 读取）；-i 放最后，避免多值参数吞掉其他参数。log 为路径时进程结束后写入全部输出。"""
         command = [self.executable, "exec", "--skip-git-repo-check", "--ephemeral", "-C", workdir, "-o", os.path.join(workdir, "last.txt"), *options]
+        if self.model:
+            command += ["-m", self.model]
         for image in images:
             command += ["-i", image]
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
+        timed_out = False
         try:
-            _, stderr = process.communicate(prompt.encode("utf-8"), timeout=timeout)
+            stdout, stderr = process.communicate(prompt.encode("utf-8"), timeout=timeout)
         except subprocess.TimeoutExpired:
             _kill_tree(process)
-            process.communicate()
-            raise AgentError("agent 超时") from None
+            stdout, stderr = process.communicate()
+            timed_out = True
+        if log:
+            with open(log, "wb") as handle:
+                handle.write(stdout + stderr)
+        if timed_out:
+            raise AgentError("agent 超时")
         if process.returncode != 0:
             raise AgentError(f"agent 运行失败（退出码 {process.returncode}）：\n{_stderr_tail(stderr)}")
 
@@ -84,6 +106,8 @@ class CodexAgent(BoardAgent):
         if not produced:
             raise AgentError("没有生成出图片")
         return max(produced, key=os.path.getmtime)
+
+    def edit(self, prompt, workdir, images=()): self._run(["-s", "workspace-write"], prompt, list(images), workdir, EDIT_TIMEOUT, log=os.path.join(workdir, AGENT_LOG))
 
 
 def find_codex(explicit=None):

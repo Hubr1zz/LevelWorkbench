@@ -18,6 +18,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT, os.path.join(ROOT, "tools")]
 
 from artpipeline import navigation  # noqa: E402
+from artpipeline.level import LEVEL_DIR, LEVEL_FILE  # noqa: E402
 from artpipeline.model import Scene  # noqa: E402
 from artpipeline.rules import ID_COLLECTIONS, validate_scene  # noqa: E402
 from check_all import run_geometry, run_render  # noqa: E402
@@ -790,6 +791,8 @@ class Workbench:
         self._geometry = None
         self._geometry_mtime = None
         self._last_run = None
+        from .level_service import LevelService  # noqa: PLC0415 level_service 要用本模块的 WorkbenchError，放在函数内避免循环导入
+        self.level = LevelService(self)
 
     # ---- 路径 ----
     def _resolve(self, relative): return os.path.normpath(os.path.join(self.dir, relative))
@@ -868,6 +871,7 @@ class Workbench:
             "navigation": self._navigation(data),
             "boards": self._boards(data, stage, todo, names, paintover_open),
             "assets": self._assets(data, stage, names),
+            "level": {"exists": os.path.isfile(os.path.join(self.dir, LEVEL_DIR, LEVEL_FILE))},
         }
         _board_progress(todo, state["boards"])
         return state, data

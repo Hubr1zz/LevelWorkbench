@@ -2,13 +2,17 @@
 
 数据层直接调 API；工作台用 TestClient；设置了 ARTPIPELINE_BLENDER 时再跑几何层与出图用例。
 """
+import contextlib
 import copy
+import io
 import json
 import os
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zlib
 
@@ -17,11 +21,19 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 
 from artpipeline import navigation  # noqa: E402
+from artpipeline.glb import GlbError, load_mesh, load_points  # noqa: E402
 from artpipeline.heightfield import Heightfield, decode_png  # noqa: E402
-from artpipeline.model import Scene  # noqa: E402
+from artpipeline.level import CONTEXT, EDITABLE, LOCKED, MODE_BOX, MODE_CELL, MODE_PICK, Level, allowed_box, box_inside, box_of, cells_adjacent, classify, load_level, new_level_data, object_aabb  # noqa: E402
+from artpipeline.level_edit import KIND_GENERATE, EditError, accept, approve_unlock, begin, edit_dir, kind_of, load_edit, merge, reject, undo, work_dir  # noqa: E402
+from artpipeline.level_edit import preview as preview_selection  # noqa: E402
+from artpipeline.region import HELPER_FILE, HELPER_SOURCE, MAX_IMAGES, REGION_FILE, RENDER_DIR, RESULT_FILE, RUN_COMMAND, RUN_FILE, SCRIPT_FILE, TASK_FILE, check_data, export_package, package_images, preview_data, task_text  # noqa: E402
+from artpipeline.mathutil import aabb_center, aabb_of_points, aabb_union  # noqa: E402
+from artpipeline.model import Scene, load_scene, parts_aabb  # noqa: E402
+from artpipeline.report import Report  # noqa: E402
 from artpipeline.rules import validate_scene  # noqa: E402
 from check_all import run_geometry, run_render  # noqa: E402
-from workbench.agents import AgentError, BoardAgent  # noqa: E402
+import region_edit  # noqa: E402
+from workbench.agents import AgentError, BoardAgent, CodexAgent  # noqa: E402
 from workbench.board_flow import ASSETS_SCHEMA, DISCUSS_SCHEMA  # noqa: E402
 
 EXAMPLE_DIR = os.path.join(ROOT, "examples", "cup_colony")
@@ -247,6 +259,617 @@ def _navigation_cases():
     _check("可站立模式没有 unreachable", stand.counts()["unreachable"] == 0 and stand.counts()["walkable"] == 200, str(stand.counts()))
 
 
+# ---- 落地几何与区域修改（不需要 Blender）----
+BOX_TRIANGLES = [(0, 1, 3), (0, 3, 2), (4, 6, 7), (4, 7, 5), (0, 4, 5), (0, 5, 1), (2, 3, 7), (2, 7, 6), (0, 2, 6), (0, 6, 4), (1, 5, 7), (1, 7, 3)]
+
+
+INDEX_TYPES = {"B": 5121, "H": 5123, "I": 5125}
+
+
+def _glb(vertices, triangles, translation=None, index_code=None, indexed=True):
+    """测试用最小 GLB：Z 向上顶点转 glTF 的 Y 向上 (x, z, -y)；translation 为 glTF 空间的节点平移。
+
+    index_code 为下标的 struct 格式 B / H / I，缺省按顶点数取 H 或 I；indexed 为假时不写 indices，顶点按三角形顺序展开。
+    """
+    if not indexed:
+        vertices = [vertices[index] for triangle in triangles for index in triangle]
+    points = [(x, z, -y) for x, y, z in vertices]
+    positions = b"".join(struct.pack("<3f", *point) for point in points)
+    flat = [index for triangle in triangles for index in triangle] if indexed else []
+    code = index_code or ("I" if len(points) > 65535 else "H")
+    indices = struct.pack(f"<{len(flat)}{code}", *flat)
+    binary = positions + indices + b"\x00" * (-len(indices) % 4)
+    node = {"mesh": 0}
+    if translation:
+        node["translation"] = list(translation)
+    primitive = {"attributes": {"POSITION": 0}}
+    accessors = [{"bufferView": 0, "componentType": 5126, "count": len(points), "type": "VEC3", "min": [min(p[i] for p in points) for i in range(3)], "max": [max(p[i] for p in points) for i in range(3)]}]
+    views = [{"buffer": 0, "byteOffset": 0, "byteLength": len(positions)}]
+    if indexed:
+        primitive["indices"] = 1
+        accessors.append({"bufferView": 1, "componentType": INDEX_TYPES[code], "count": len(flat), "type": "SCALAR"})
+        views.append({"buffer": 0, "byteOffset": len(positions), "byteLength": len(indices)})
+    document = {"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [node], "meshes": [{"primitives": [primitive]}], "accessors": accessors, "bufferViews": views, "buffers": [{"byteLength": len(binary)}]}
+    text = json.dumps(document).encode("utf-8")
+    text += b" " * (-len(text) % 4)
+    total = 12 + 8 + len(text) + 8 + len(binary)
+    return b"glTF" + struct.pack("<II", 2, total) + struct.pack("<I", len(text)) + b"JSON" + text + struct.pack("<I", len(binary)) + b"BIN\x00" + binary
+
+
+def _corners(low, high): return [[x, y, z] for x in (low[0], high[0]) for y in (low[1], high[1]) for z in (low[2], high[2])]
+
+
+def _box_glb(low, high, translation=None): return _glb(_corners(low, high), BOX_TRIANGLES, translation)
+
+
+CUBE = "meshes/cube4.glb"
+CUBE_GLB = _box_glb([-2, -2, 0], [2, 2, 4])
+ROCK_GLB = _box_glb([-1, -1, 0], [1, 1, 2])
+EDIT_BOX = {"min": [100, 100, 0], "max": [120, 120, 16]}
+# inside / inside2 在框内；straddle 跨 x=120；big 为 oversized 且完全在框内；near 在框外 4 米；far 远离。
+BOX_SPECS = [
+    ("inside", [110, 110, 2], {}),
+    ("inside2", [116, 116, 8], {}),
+    ("straddle", [120, 110, 2], {}),
+    ("big", [108, 108, 2], {"scale": 3, "oversized": True, "source": "f_hero"}),
+    ("near", [126, 110, 2], {}),
+    ("far", [200, 200, 2], {}),
+]
+
+
+def _obj(level, obj_id, position, mesh=CUBE, scale=None, nav="blocked", **extra):
+    transform = {"position": list(position)}
+    if scale is not None:
+        transform["scale"] = scale
+    low, high = object_aabb(level.resolve(mesh), transform)
+    return {"id": obj_id, **extra, "mesh": mesh, "transform": transform, "nav": nav, "aabb": {"min": low, "max": high}}
+
+
+def _level(temp_root, name, specs=BOX_SPECS, scene=BASE, with_refs=False, files=None):
+    """场景副本（缺省为示例）加 level/（网格 cube4.glb 与 specs 物件）。返回 (scene_path, Level)。"""
+    scene_path = _write(temp_root, name, scene, with_refs=with_refs, files={f"level/{CUBE}": CUBE_GLB, **(files or {})})
+    scene = load_scene(scene_path)
+    level = Level(scene, new_level_data(scene))
+    level.data["objects"] = [_obj(level, obj_id, position, **extra) for obj_id, position, extra in specs]
+    level.save()
+    return scene_path, level
+
+
+def _edit_fixture(temp_root, name, work=None):
+    """新关卡上框选 EDIT_BOX 取出，work 为 {work/ 内相对路径: 字节}。返回 (scene_path, Level, edit)。"""
+    scene_path, level = _level(temp_root, name)
+    edit = begin(level, MODE_BOX, EDIT_BOX)
+    for relative, blob in (work or {}).items():
+        _write_bytes(os.path.join(work_dir(level, edit["id"]), relative), blob)
+    return scene_path, level, edit
+
+
+def _add(mesh, position, **extra): return {"mesh": mesh, "transform": {"position": list(position), **extra}, "nav": "blocked"}
+
+
+def _codes(merged): return sorted(merged.report.codes())
+
+
+def _raises(action):
+    try:
+        action()
+    except EditError:
+        return True
+    return False
+
+
+def _glb_cases(temp_root):
+    low, high = [1, 2, 3], [4, 6, 9]
+    path = os.path.join(temp_root, "glb", "box.glb")
+    _write_bytes(path, _box_glb(low, high))
+    box = aabb_of_points(load_points(path))
+    _check("GLB：盒子顶点往返后为原 Z 向上包围盒", box == (low, high), str(box))
+    _write_bytes(path, _box_glb(low, high, translation=(10, 20, 30)))
+    box = aabb_of_points(load_points(path))
+    _check("GLB：节点平移 (10, 20, 30)（glTF）→ Z 向上偏移 (10, -30, 20)", box == ([11, -28, 23], [14, -24, 29]), str(box))
+    failures = []
+    for name, blob in (("截断", CUBE_GLB[:60]), ("乱码", b"not a glb file at all")):
+        _write_bytes(path, blob)
+        try:
+            load_points(path)
+            failures.append(name)
+        except GlbError:
+            pass
+    _check("GLB：截断或乱码文件 → GlbError", not failures, str(failures))
+    _write_bytes(path, _box_glb(low, high))
+    points, triangles = load_mesh(path)
+    in_range = all(0 <= index < len(points) for triangle in triangles for index in triangle)
+    _check("GLB：load_mesh 读出立方体 8 个顶点、12 个三角形、下标都在范围内，load_points 与之一致", len(points) == 8 and len(triangles) == 12 and in_range and load_points(path) == points, f"{len(points)} {triangles}")
+    corners = _corners(low, high)
+    for label, blob in (("不带 indices", _glb(corners, BOX_TRIANGLES, indexed=False)), ("无符号字节下标", _glb(corners, BOX_TRIANGLES, index_code="B"))):
+        _write_bytes(path, blob)
+        points, triangles = load_mesh(path)
+        faces = sorted(tuple(sorted(tuple(points[index]) for index in triangle)) for triangle in triangles)
+        expected = sorted(tuple(sorted(tuple(corners[index]) for index in triangle)) for triangle in BOX_TRIANGLES)
+        _check(f"GLB：{label}的立方体 → 12 个三角形，顶点与原三角形一致", len(triangles) == 12 and faces == expected, f"{len(points)} {triangles}")
+
+
+def _cell_cases(level):
+    first = _obj(level, "first", [-384, -234, -54])
+    negative = _obj(level, "negative", [-420, -260, -70])
+    farther = _obj(level, "farther", [110, 110, 2])
+    cells = [level.cell_of(item) for item in (first, negative, farther)]
+    _check("格子：首格 (0,0,0)、原点外 (-1,-1,-1)、远处 (15,11,4)", cells == [(0, 0, 0), (-1, -1, -1), (15, 11, 4)], str(cells))
+    consistent = all(box_inside((aabb_center(box_of(item)),) * 2, level.cell_box(level.cell_of(item))) for item in (first, negative, farther))
+    _check("格子：cell_box((0,0,0)) 从原点起一格，且各物件中心落在所属格内", level.cell_box((0, 0, 0)) == ([-400, -250, -60], [-368, -218, -44]) and consistent, str(level.cell_box((0, 0, 0))))
+
+
+LEVEL_MUTATIONS = [
+    ("level.schema-invalid", lambda level: level.data["objects"][0].pop("nav")),
+    ("level.mesh-missing", lambda level: level.data["objects"][0].update(mesh="meshes/nope.glb")),
+    ("level.aabb-stale", lambda level: level.data["objects"][0]["aabb"].update(min=[value + 1 for value in level.data["objects"][0]["aabb"]["min"]])),
+    ("level.object-oversize", lambda level: level.data["objects"].append(_obj(level, "wall", [0, 0, 0], scale=[10, 1, 1]))),
+    ("level.oversized-not-allowed", lambda level: level.data["objects"].append(_obj(level, "wall", [0, 0, 0], scale=[10, 1, 1], oversized=True))),
+    ("level.outside-bounds", lambda level: level.data["objects"].append(_obj(level, "edge", [399, 0, 0]))),
+    ("id.unknown", lambda level: level.data["objects"][0].update(source="f_nope")),
+    ("id.duplicate", lambda level: level.data["objects"][1].update(id="inside")),
+]
+
+
+def _level_report(temp_root, name, mutation):
+    scene_path, level = _level(temp_root, name)
+    mutation(level)
+    level.save()
+    return validate_scene(scene_path)
+
+
+def _level_rule_cases(temp_root):
+    scene_path, level = _level(temp_root, "level_clean")
+    report = validate_scene(scene_path)
+    _check("落地几何：干净关卡数据层 0 错误", not report.errors, json.dumps(report.errors, ensure_ascii=False))
+    _cell_cases(level)
+    for index, (code, mutation) in enumerate(LEVEL_MUTATIONS):
+        report = _level_report(temp_root, f"level_rule_{index}", mutation)
+        _check(f"落地几何：变异 → {code}", code in report.codes(), f"实际：{sorted(report.codes())}")
+    report = _level_report(temp_root, "level_rule_hero", lambda level: level.data["objects"].append(_obj(level, "wall", [0, 0, 0], scale=[10, 1, 1], oversized=True, source="f_hero")))
+    _check("落地几何：oversized 且 source 为 hero 形体 → 无错误", not report.errors, json.dumps(report.errors, ensure_ascii=False))
+
+
+def _classify_cases(temp_root):
+    _, level = _level(temp_root, "level_classify")
+    identities = classify(level, {"mode": MODE_BOX, "box": EDIT_BOX})
+    _check("身份：完全在框内 → 可改", identities.get("inside") == EDITABLE and identities.get("inside2") == EDITABLE, str(identities))
+    _check("身份：跨框边界 → 锁定", identities.get("straddle") == LOCKED, str(identities))
+    _check("身份：oversized 完全在框内 → 锁定", identities.get("big") == LOCKED, str(identities))
+    _check("身份：框外 4 米（contextMargin 8）→ 上下文", identities.get("near") == CONTEXT, str(identities))
+    _check("身份：远处物件不在区域包内", "far" not in identities, str(identities))
+    big = level.index()["big"]
+    identities = classify(level, {"mode": MODE_PICK, "box": big["aabb"], "picked": "big"})
+    editable = [obj_id for obj_id, identity in identities.items() if identity == EDITABLE]
+    _check("身份：点选 big → 只有 big 可改，其 aabb 内的 inside 锁定", editable == ["big"] and identities.get("inside") == LOCKED, str(identities))
+    inside = level.index()["inside"]
+    cell = list(level.cell_of(inside))
+    low, high = level.cell_box(cell)
+    identities = classify(level, {"mode": MODE_CELL, "box": {"min": low, "max": high}, "cell": cell})
+    _check("身份：按格子归属，伸出格子的 inside 仍可改", identities.get("inside") == EDITABLE and not box_inside(box_of(inside), (low, high)), f"{cell} {identities}")
+
+
+def _begin_cases(temp_root):
+    _, level = _level(temp_root, "level_begin")
+    _check("取出：box 边长小于 minBox → EditError", _raises(lambda: begin(level, MODE_BOX, {"min": [100, 100, 0], "max": [103, 120, 16]})))
+    _check("取出：box 边长超过 maxBox → EditError", _raises(lambda: begin(level, MODE_BOX, {"min": [100, 100, 0], "max": [170, 120, 16]})))
+    first = begin(level, MODE_BOX, EDIT_BOX)
+    _check("取出：第二个修改与第一个范围重叠 → EditError", _raises(lambda: begin(level, MODE_BOX, {"min": [110, 110, 0], "max": [130, 130, 16]})))
+    second = begin(level, MODE_BOX, {"min": [200, 200, 0], "max": [220, 220, 16]})
+    _check("取出：远处第二个修改成功，ID 为 e0001、e0002", (first["id"], second["id"]) == ("e0001", "e0002") and second["status"] == "draft", f"{first['id']} {second['id']}")
+
+
+def _accept_cases(temp_root):
+    scene_path, level, edit = _edit_fixture(temp_root, "level_add", {"rock.glb": ROCK_GLB})
+    merged = merge(level, edit, {"add": [{"name": "岩块", **_add("rock.glb", [114, 104, 2])}], "summary": "加一块岩石"})
+    _check("合并：框内新增物件 0 错误", not merged.report.errors, json.dumps(merged.report.errors, ensure_ascii=False))
+    if merged.report.errors:
+        return
+    accept(level, edit, merged)
+    saved = load_level(level.scene).index().get("o_e0001_0", {})
+    copied = os.path.isfile(level.resolve("meshes/e0001_rock.glb"))
+    status = load_edit(level, edit["id"])["status"]
+    _check("接受：level.json 新增 o_e0001_0、网格复制为 meshes/e0001_rock.glb、状态 accepted", saved.get("mesh") == "meshes/e0001_rock.glb" and copied and status == "accepted", f"{saved} {copied} {status}")
+    report = validate_scene(scene_path)
+    _check("接受：之后数据层仍 0 错误", not report.errors, json.dumps(report.errors, ensure_ascii=False))
+
+
+def _outside_mesh(level, edit): _write_bytes(level.resolve(CUBE), ROCK_GLB)
+
+
+def _outside_entry(level, edit):
+    level.index()["far"]["nav"] = "walkable"
+    level.save()
+
+
+def _editable_entry(level, edit):
+    level.index()["inside"]["nav"] = "walkable"
+    level.save()
+
+
+MERGE_ERRORS = [
+    ("修改锁定物件", "edit.locked-touched", None, {"modify": [{"id": "straddle", "nav": "walkable"}]}),
+    ("新增物件伸出框外", "edit.out-of-box", None, {"add": [_add("rock.glb", [119.5, 104, 2])]}),
+    ("网格路径 ../outside.glb", "edit.result-invalid", None, {"add": [_add("../outside.glb", [110, 104, 2])]}),
+    ("网格文件不存在", "level.mesh-missing", None, {"add": [_add("nope.glb", [110, 104, 2])]}),
+    ("新增物件大于一格", "level.object-oversize", None, {"add": [_add("rock.glb", [110, 104, 2], scale=[20, 1, 1])]}),
+    ("取出后改写 meshes/ 下已有文件", "edit.outside-changed", _outside_mesh, {}),
+    ("取出后改动非可改物件条目", "edit.outside-changed", _outside_entry, {}),
+    ("取出后改动可改物件条目", "edit.stale", _editable_entry, {}),
+    ("结果格式错误（add 缺 nav）", "edit.result-invalid", None, {"add": [{"mesh": "rock.glb", "transform": {"position": [110, 104, 2]}}]}),
+]
+
+
+def _merge_error_cases(temp_root):
+    for index, (label, code, tamper, result) in enumerate(MERGE_ERRORS):
+        _, level, edit = _edit_fixture(temp_root, f"level_merge_{index}", {"rock.glb": ROCK_GLB})
+        if tamper:
+            tamper(level, edit)
+        merged = merge(level, edit, result)
+        _check(f"合并：{label} → {code}", code in merged.report.codes(), f"实际：{_codes(merged)}")
+
+
+def _unlock_cases(temp_root):
+    _, level, edit = _edit_fixture(temp_root, "level_unlock", {"rock.glb": ROCK_GLB})
+    merged = merge(level, edit, {"unlockRequests": [{"id": "straddle", "reason": "要把它挪进框内"}]})
+    _check("解锁：申请解锁锁定物件 → 返回申请、无 patch、无错误", merged.unlock_requests and not merged.patch and merged.objects is None and not merged.report.errors, f"{merged.unlock_requests} {_codes(merged)}")
+    approve_unlock(level, edit, ["straddle"])
+    _check("解锁：同意后 straddle 可改", classify(level, edit).get("straddle") == EDITABLE and edit["identities"].get("straddle") == EDITABLE, str(edit["identities"]))
+    move = {"modify": [{"id": "straddle", "transform": {"position": [119, 110, 2]}}]}
+    merged = merge(level, edit, move)
+    _check("解锁：在原 aabb 与框的外接盒内移动已解锁物件 → 0 错误", not merged.report.errors, json.dumps(merged.report.errors, ensure_ascii=False))
+    merged = merge(level, edit, {**move, "add": [_add("rock.glb", [121, 104, 2])]})
+    out = [entry["target"] for entry in merged.report.errors if entry["code"] == "edit.out-of-box"]
+    _check("解锁：其他新增物件仍限于框内 → 仅 add[0] 报 edit.out-of-box", out == ["add[0]"], f"实际：{merged.report.errors}")
+    merged = merge(level, edit, {"unlockRequests": [{"id": "big", "reason": "想改主杯"}]})
+    _check("解锁：申请解锁 oversized 物件 → edit.result-invalid", "edit.result-invalid" in merged.report.codes(), f"实际：{_codes(merged)}")
+
+
+def _dedup_cases(temp_root):
+    _, level, edit = _edit_fixture(temp_root, "level_dedup", {"copy.glb": CUBE_GLB})
+    merged = merge(level, edit, {"add": [_add("copy.glb", [114, 104, 2])]})
+    entry = merged.patch[0]["after"] if merged.patch else {}
+    _check("合并：新增网格与已有网格内容相同 → 复用已有路径、不复制文件", not merged.report.errors and not merged.files and entry.get("mesh") == CUBE, f"{_codes(merged)} {merged.files} {entry.get('mesh')}")
+
+
+def _accepted(level, result):
+    edit = begin(level, MODE_BOX, EDIT_BOX)
+    merged = merge(level, edit, result)
+    if merged.report.errors:
+        raise AssertionError(json.dumps(merged.report.errors, ensure_ascii=False))
+    return accept(level, edit, merged)
+
+
+def _undo_cases(temp_root):
+    _, level = _level(temp_root, "level_undo")
+    before = sorted(copy.deepcopy(level.data["objects"]), key=lambda obj: obj["id"])
+    first = _accepted(level, {"remove": ["inside"], "modify": [{"id": "inside2", "transform": {"position": [116, 116, 4]}}]})
+    undo(level, first)
+    restored = sorted(load_level(level.scene).data["objects"], key=lambda obj: obj["id"])
+    status = load_edit(level, first["id"])["status"]
+    _check("撤销：删除 + 修改被接受后撤销 → 物件条目恢复原样、状态 undone", restored == before and status == "undone", f"{status} {json.dumps(restored, ensure_ascii=False)[:300]}")
+    second = _accepted(level, {"modify": [{"id": "inside2", "transform": {"position": [116, 116, 4]}}]})
+    _accepted(level, {"modify": [{"id": "inside2", "nav": "walkable"}]})
+    _check("撤销：之后的修改动过同一物件时撤销较早的修改 → EditError", _raises(lambda: undo(level, second)))
+
+
+FAR_BOX = {"min": [196, 196, 0], "max": [212, 212, 16]}
+# 归属格子 (0,0,0)（x −400..−368），但向 +X 伸出格子 7 米，超过 generateOverflow 的 4 米。
+STICKING_OUT = ("sticking", [-369, -234, -60], {"scale": 4})
+
+
+def _parallel_cases(temp_root):
+    _, level = _level(temp_root, "level_parallel", BOX_SPECS + [("far2", [204, 204, 2], {})])
+    near_edit, far_edit = begin(level, MODE_BOX, EDIT_BOX), begin(level, MODE_BOX, FAR_BOX)
+    near_merged, far_merged = merge(level, near_edit, {"remove": ["inside"]}), merge(level, far_edit, {"remove": ["far2"]})
+    accept(level, far_edit, far_merged)
+    accept(level, near_edit, near_merged)
+    ids = set(load_level(level.scene).index())
+    _check("并行：两个不相交的修改先合并、再先后接受 → 两边的改动都保留", "inside" not in ids and "far2" not in ids and "far" in ids, str(sorted(ids)))
+    _, level = _level(temp_root, "level_parallel_late", BOX_SPECS + [("far2", [204, 204, 2], {})])
+    near_edit, far_edit = begin(level, MODE_BOX, EDIT_BOX), begin(level, MODE_BOX, FAR_BOX)
+    accept(level, far_edit, merge(level, far_edit, {"remove": ["far2"]}))
+    merged = merge(level, near_edit, {"remove": ["inside"]})
+    _check("并行：另一个修改接受之后才合并 → 它改动的物件不算 edit.outside-changed", not merged.report.errors, f"实际：{_codes(merged)}")
+    _, level, edit = _edit_fixture(temp_root, "level_accept_stale")
+    merged = merge(level, edit, {"remove": ["inside"]})
+    level.index()["inside"]["nav"] = "walkable"
+    level.save()
+    _check("接受：合并之后物件又被改动 → EditError，level.json 不变", _raises(lambda: accept(level, edit, merged)) and "inside" in load_level(level.scene).index())
+    _, level = _level(temp_root, "level_nav_only", [STICKING_OUT])
+    edit = begin(level, MODE_CELL, cell=[0, 0, 0])
+    merged = merge(level, edit, {"modify": [{"id": "sticking", "nav": "walkable"}]})
+    _check("合并：只改 nav 不重查范围（物件本来就伸出格子）→ 0 错误", not merged.report.errors, f"实际：{_codes(merged)}")
+    merged = merge(level, edit, {"modify": [{"id": "sticking", "transform": {"position": [-369, -234, -60], "scale": 4}}]})
+    _check("合并：同一物件给出 transform 则按范围检查 → edit.out-of-box", "edit.out-of-box" in merged.report.codes(), f"实际：{_codes(merged)}")
+
+
+# ---- 分块生成（第 5 节）----
+GEN_CELL = [12, 7, 4]    # x −16..16、y −26..6、z 4..20：示例出生点所在的格子
+GEN_NEXT = [13, 7, 4]    # GEN_CELL 的 +X 邻格
+GEN_FAR = [15, 11, 4]    # 与前两格都不相邻
+# gen_a / gen_a2 在 GEN_CELL（来源 f_lower，在 x=12 相接）；gen_b 在 GEN_NEXT（f_side_1，与 gen_a 在 x=16 相接）；gen_c 在 GEN_FAR（群落实例 c_mid#0）。
+GEN_SPECS = [
+    ("gen_a", [14, 0, 6], {"source": "f_lower"}),
+    ("gen_a2", [10, 0, 6], {"source": "f_lower"}),
+    ("gen_b", [18, 0, 6], {"source": "f_side_1"}),
+    ("gen_c", [110, 110, 2], {"source": "c_mid#0"}),
+]
+GEN_REMOVE = ["gen_a", "gen_a2"]
+
+
+def _gen_add(position, **extra): return {**_add("rock.glb", position), **extra}
+
+
+def _edit_error(action):
+    """运行 action，返回 EditError 的消息；没有抛出时为空串。"""
+    try:
+        action()
+    except EditError as error:
+        return str(error)
+    return ""
+
+
+def _generate_begin_cases(temp_root):
+    _, level = _level(temp_root, "generate_begin")
+    message = _edit_error(lambda: begin(level, MODE_BOX, EDIT_BOX, kind=KIND_GENERATE))
+    _check("生成取出：框选 → EditError（只能按格子或点选超大物件）", "只能按格子或点选超大物件" in message, message)
+    message = _edit_error(lambda: begin(level, MODE_CELL, cell=[0, 0, 0], kind=KIND_GENERATE))
+    _check("生成取出：空格子 → EditError（没有可生成的物件）", "没有可生成的物件" in message, message)
+    message = _edit_error(lambda: begin(level, MODE_PICK, picked="inside", kind=KIND_GENERATE))
+    _check("生成取出：点选非 oversized 物件 → EditError（只有超大物件可以单独生成）", "只有超大物件可以单独生成" in message, message)
+    edit = begin(level, MODE_PICK, picked="big", kind=KIND_GENERATE)
+    saved = load_edit(level, edit["id"])
+    _check("生成取出：点选 oversized 物件 → 成功、edit.json 记 kind generate；旧记录没有 kind 时按 edit 处理", saved["kind"] == KIND_GENERATE and kind_of(saved) == KIND_GENERATE and kind_of({}) == "edit" and begin(level, MODE_BOX, FAR_BOX)["kind"] == "edit", str(saved.get("kind")))
+
+
+GENERATE_ERRORS = [
+    ("修改可改物件", {"modify": [{"id": "gen_a", "nav": "walkable"}], "remove": GEN_REMOVE}, "gen_a", "不能修改"),
+    ("有可改物件没删", {"remove": ["gen_a"], "add": [_gen_add([6, 0, 6], source="f_lower")]}, "gen_a2", "没有被删除"),
+    ("新物件没写 source", {"remove": GEN_REMOVE, "add": [_gen_add([6, 0, 6])]}, "add[0]", "没有写 source"),
+    ("新物件的 source 不是被替换的来源", {"remove": GEN_REMOVE, "add": [_gen_add([6, 0, 6], source="f_side_1")]}, "add[0]", "不是这次被替换的来源"),
+    ("新物件包围盒中心在邻格", {"remove": GEN_REMOVE, "add": [_gen_add([17, 0, 6], source="f_lower")]}, "add[0]", "不在本格内"),
+]
+
+
+def _generate_merge_cases(temp_root):
+    _, level = _level(temp_root, "generate_merge", GEN_SPECS)
+    edit = begin(level, MODE_CELL, cell=GEN_CELL, kind=KIND_GENERATE)
+    _write_bytes(os.path.join(work_dir(level, edit["id"]), "rock.glb"), ROCK_GLB)
+    for label, result, target, fragment in GENERATE_ERRORS:
+        found = [entry for entry in merge(level, edit, result).report.errors if entry["code"] == "edit.generate-invalid"]
+        _check(f"生成合并：{label} → 一条 edit.generate-invalid（{target}）", len(found) == 1 and found[0]["target"] == target and fragment in found[0]["message"], json.dumps(found, ensure_ascii=False))
+    merged = merge(level, edit, {"remove": GEN_REMOVE, "add": [_gen_add([6, 0, 6], source="f_lower", name="细化矮杯")], "summary": "细化"})
+    _check("生成合并：删除全部可改物件 + 带 source 且中心在格内的新增 → 0 错误", not merged.report.errors, f"实际：{_codes(merged)}")
+    if merged.report.errors:
+        return
+    accept(level, edit, merged)
+    added = load_level(level.scene).index().get("o_e0001_0", {})
+    ids = set(load_level(level.scene).index())
+    _check("生成接受：新物件带 source、粗层物件被删除、格子里只剩新物件", added.get("source") == "f_lower" and not ids & set(GEN_REMOVE) and [obj["id"] for obj in load_level(level.scene).cells()[tuple(GEN_CELL)]] == ["o_e0001_0"], json.dumps(added, ensure_ascii=False))
+
+
+def _generate_cell_cases(temp_root):
+    _, level = _level(temp_root, "generate_cells", GEN_SPECS + [("gen_big", [100, 100, 2], {"scale": 3, "oversized": True, "source": "f_hero"})])
+    cells = {cell: [obj["id"] for obj in objects] for cell, objects in level.cells().items()}
+    _check("格子：Level.cells 只含非 oversized 物件、按 cell_of 归属", cells == {tuple(GEN_CELL): ["gen_a", "gen_a2"], tuple(GEN_NEXT): ["gen_b"], tuple(GEN_FAR): ["gen_c"]}, str(cells))
+    adjacent = [cells_adjacent(GEN_CELL, other) for other in (GEN_CELL, GEN_NEXT, [13, 8, 5], [14, 7, 4], GEN_FAR)]
+    _check("格子：cells_adjacent 含自身与对角，相差 2 格不相邻", adjacent == [True, True, True, False, False], str(adjacent))
+
+
+def _generate_pick_cases(temp_root):
+    _, level = _level(temp_root, "generate_pick", [("huge", [100, 100, 2], {"scale": [10, 1, 1], "oversized": True, "source": "f_hero"})])
+    edit = begin(level, MODE_PICK, picked="huge", kind=KIND_GENERATE)
+    _write_bytes(os.path.join(work_dir(level, edit["id"]), "cube.glb"), CUBE_GLB)
+    merged = merge(level, edit, {"remove": ["huge"], "add": [{**_add("cube.glb", [100, 100, 2], scale=[10, 1, 1]), "source": "f_hero"}]})
+    added = [item["after"] for item in merged.patch if item["after"]]
+    _check("生成合并：超大物件的替代物超过一格 → 0 错误、仍标 oversized", not merged.report.errors and len(added) == 1 and added[0].get("oversized") is True, f"实际：{_codes(merged)} {json.dumps(added, ensure_ascii=False)[:200]}")
+
+
+def _generate_cases(temp_root):
+    _generate_begin_cases(temp_root)
+    _generate_pick_cases(temp_root)
+    _generate_merge_cases(temp_root)
+    _generate_cell_cases(temp_root)
+
+
+# ---- 区域包与命令行流程（不需要 Blender）----
+REGION_PROMPT = "在空地上加一块可以踩的石头"
+
+
+class FakeEditAgent(BoardAgent):
+    """在 workdir 写 out/rock.glb 与 result.json；result 为 None 时不写 result.json，error 非空时抛 AgentError。"""
+    name = "FakeEdit"
+
+    def __init__(self, result=None, error=None):
+        self.result = result
+        self.error = error
+
+    def edit(self, prompt, workdir, images=()):
+        if self.error:
+            raise AgentError(self.error)
+        _write_bytes(os.path.join(workdir, "out", "rock.glb"), ROCK_GLB)
+        if self.result is not None:
+            _write_bytes(os.path.join(workdir, RESULT_FILE), json.dumps(self.result, ensure_ascii=False).encode("utf-8"))
+
+
+def _quiet(action):
+    """运行 action 并截下它的打印，返回 (返回值, 输出)。"""
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        value = action()
+    return value, buffer.getvalue()
+
+
+def _region_fixture(temp_root, name, work=None):
+    scene_path, level, edit = _edit_fixture(temp_root, name, work)
+    edit["prompt"] = REGION_PROMPT
+    return scene_path, level, edit
+
+
+def _codex_model_cases():
+    previous = os.environ.get("ARTPIPELINE_CODEX_MODEL")
+    os.environ["ARTPIPELINE_CODEX_MODEL"] = "env-model"
+    try:
+        from_env = CodexAgent("x").model
+    finally:
+        os.environ.pop("ARTPIPELINE_CODEX_MODEL")
+        if previous is not None:
+            os.environ["ARTPIPELINE_CODEX_MODEL"] = previous
+    _check("agent：CodexAgent 显式模型优先，否则取 ARTPIPELINE_CODEX_MODEL", CodexAgent("x", "m").model == "m" and from_env == "env-model", str(from_env))
+
+
+def _task_text_cases(temp_root):
+    _, level, edit = _region_fixture(temp_root, "region_task")
+    text = task_text(level, edit)
+    _check("区域包：指令含描述、运行脚本名和 edit ID", REGION_PROMPT in text and RUN_COMMAND in text and edit["id"] in text, text[-800:])
+
+
+def _preview_cases(temp_root):
+    _, level, edit = _region_fixture(temp_root, "region_preview", {"rock.glb": ROCK_GLB})
+    merged = merge(level, edit, {"add": [_add("rock.glb", [114, 104, 2])], "remove": ["inside"]})
+    before, after = preview_data(level, edit, merged)
+    added = next((obj for obj in after["objects"] if obj["id"] == "o_e0001_0"), {})
+    after_ids = {obj["id"] for obj in after["objects"]}
+    source = os.path.normpath(os.path.join(work_dir(level, edit["id"]), "rock.glb"))
+    _check("对比：after 的新增物件 changed 且网格为 work/ 内绝对路径，删除的物件不在 after", not merged.report.errors and added.get("changed") is True and added.get("mesh") == source and "inside" not in after_ids, f"{_codes(merged)} {added} {sorted(after_ids)}")
+    befores = {obj["id"]: obj for obj in before["objects"]}
+    _check("对比：before 与 classify 一致、无 changed、网格为绝对路径", {key: obj["identity"] for key, obj in befores.items()} == classify(level, edit) and not any("changed" in obj for obj in befores.values()) and all(os.path.isabs(obj["mesh"]) for obj in befores.values()), json.dumps(before["objects"], ensure_ascii=False)[:500])
+
+
+def _check_data_cases(temp_root):
+    _, level, edit = _region_fixture(temp_root, "region_check_data", {"rock.glb": ROCK_GLB})
+    merged = merge(level, edit, {"add": [_add("rock.glb", [114, 104, 2])], "remove": ["inside"]})
+    data = check_data(level, edit, merged)
+    before_ids = [obj["id"] for obj in data["before"]]
+    after = {obj["id"]: obj for obj in data["after"]}
+    source = os.path.normpath(os.path.join(work_dir(level, edit["id"]), "rock.glb"))
+    _check("几何检查输入：before 含全部物件且网格为绝对路径", before_ids == [obj["id"] for obj in level.data["objects"]] and all(os.path.isabs(obj["mesh"]) for obj in data["before"]), str(before_ids))
+    _check("几何检查输入：after 不含被删物件、新增物件网格为 work/ 内绝对路径", "inside" not in after and after.get("o_e0001_0", {}).get("mesh") == source, json.dumps(data["after"], ensure_ascii=False)[:500])
+    kinds = {item["id"]: item["kind"] for item in data["patch"]}
+    _check("几何检查输入：patch 的 kind 为 add / remove", kinds == {"inside": "remove", "o_e0001_0": "add"} and data["editId"] == edit["id"] and data["box"] == edit["box"], str(kinds))
+
+
+def _package_cases(temp_root):
+    _, level, edit = _region_fixture(temp_root, "region_package")
+    work = work_dir(level, edit["id"])
+    _write_bytes(os.path.join(work, RESULT_FILE), b"{}")
+    export_package(level, edit)
+    data = _load(os.path.join(work, REGION_FILE))
+    identities = {obj["id"]: obj["identity"] for obj in data["objects"]}
+    _check("区域包：region.json 的物件身份与 classify 一致、不含远处的 far", identities == classify(level, edit) and "far" not in identities, str(identities))
+    objects = level.index()
+    translations = all([row[3] for row in obj["matrix"][:3]] == objects[obj["id"]]["transform"]["position"] for obj in data["objects"])
+    allowed = allowed_box(level, edit)
+    _check("区域包：matrix 平移列等于 position、allowed 等于 allowed_box", translations and data["allowed"] == {"min": list(allowed[0]), "max": list(allowed[1])}, f"{data['allowed']} {allowed}")
+    files = [os.path.join(work, name) for name in (CUBE, SCRIPT_FILE, HELPER_FILE, RUN_FILE, TASK_FILE)]
+    _check("区域包：网格副本、edit.py、region_bpy.py、运行脚本、TASK.md 存在", all(map(os.path.isfile, files)), str([os.path.isfile(path) for path in files]))
+    _check("区域包：重新导出清掉上一轮的 result.json", not os.path.exists(os.path.join(work, RESULT_FILE)))
+
+
+PAINTOVER_FILES = {f"renders/stage2/{camera['id']}_paintover.png": b"paint" for camera in BASE["cameras"]}
+
+
+def _generate_scene():
+    """三个机位都有 paintover、f_lower 引用全部 4 张参考图：参考图加 paintover 超过 MAX_IMAGES。"""
+    scene = copy.deepcopy(BASE)
+    for camera in scene["cameras"]:
+        camera["stage2Paintover"] = f"renders/stage2/{camera['id']}_paintover.png"
+    _find(scene["forms"], "f_lower")["refs"] = [ref["id"] for ref in scene["refs"]]
+    return scene
+
+
+def _generate_package_cases(temp_root):
+    _, level = _level(temp_root, "generate_package", GEN_SPECS, scene=_generate_scene(), with_refs=True, files=PAINTOVER_FILES)
+    edit = begin(level, MODE_CELL, cell=GEN_CELL, kind=KIND_GENERATE)
+    work = export_package(level, edit)
+    data = _load(os.path.join(work, REGION_FILE))
+    low, high = level.cell_box(GEN_CELL)
+    sources = {"gen_a": "f_lower", "gen_a2": "f_lower", "gen_b": "f_side_1"}
+    _check("生成区域包：region.json 有 kind / cell / cellBox，物件带 source", data["kind"] == KIND_GENERATE and data["cell"] == GEN_CELL and data["cellBox"] == {"min": low, "max": high} and all(obj.get("source") == sources.get(obj["id"]) for obj in data["objects"] if obj["id"] in sources), json.dumps({key: data.get(key) for key in ("kind", "cell", "cellBox")}, ensure_ascii=False))
+    source = data["sources"][0] if len(data["sources"]) == 1 else {}
+    ref_files = [ref["file"] for ref in source.get("refs", [])]
+    expected = {"id": "f_lower", "kind": "form", "name": "下方矮杯", "role": "structure", "depthBand": "mid", "template": "矮杯株", "nav": "auto"}
+    _check("生成区域包：sources 只有被替换的形体 f_lower，带名称、角色、模板名、nav 与 4 张参考图（已复制）", source and {key: source.get(key) for key in expected} == expected and "expectedHeight" not in source and len(ref_files) == 4 and all(os.path.isfile(os.path.join(work, file)) for file in ref_files), json.dumps(data["sources"], ensure_ascii=False)[:600])
+    cameras = data.get("cameras", [])
+    _check("生成区域包：看得到这一格的机位带 paintover（已复制）、intent 与 style.json 写入", cameras and all(os.path.isfile(os.path.join(work, camera["paintover"])) and camera["paintover"] == f"refs/paintover_{camera['id']}.png" and "fovDeg" in camera for camera in cameras) and data.get("intent") == BASE["meta"]["intent"] and data.get("style") == "style.json" and os.path.isfile(os.path.join(work, "style.json")), json.dumps(cameras, ensure_ascii=False)[:500])
+    images = package_images(work)
+    _check("生成区域包：package_images 先 paintover 后参考图、去重、不超过 MAX_IMAGES 张、都存在", len(images) == min(MAX_IMAGES, len(cameras) + 4) and images[0] == os.path.normpath(os.path.join(work, cameras[0]["paintover"])) and len(set(images)) == len(images) and all(map(os.path.isfile, images)), str(images))
+    text = open(os.path.join(work, TASK_FILE), encoding="utf-8").read()
+    _check("生成区域包：TASK.md 是生成指令、写明格子，prompt 为空时没有「补充要求」", "分块生成任务" in text and "格子 12·7·4" in text and "补充要求" not in text and RUN_COMMAND in text, text[:600])
+    colony_edit = begin(level, MODE_CELL, cell=GEN_FAR, kind=KIND_GENERATE, prompt="杯沿加一圈苔藓")
+    work = export_package(level, colony_edit)
+    data = _load(os.path.join(work, REGION_FILE))
+    source = data["sources"][0] if len(data["sources"]) == 1 else {}
+    _check("生成区域包：群落实例来源 → kind colony、群落名称与深度带、实例模板名、模板的参考图", source.get("id") == "c_mid#0" and source.get("kind") == "colony" and source.get("name") == "中景群落" and source.get("depthBand") == "mid" and source.get("template") == "矮杯株" and [ref["id"] for ref in source.get("refs", [])] == ["r_cup_design"] and "nav" not in source, json.dumps(data["sources"], ensure_ascii=False)[:500])
+    text = open(os.path.join(work, TASK_FILE), encoding="utf-8").read()
+    _check("生成区域包：prompt 非空 → TASK.md 有「补充要求」与原文", "## 补充要求\n杯沿加一圈苔藓\n" in text, text[:800])
+    _, level, edit = _region_fixture(temp_root, "generate_package_plain")
+    work = export_package(level, edit)
+    data = _load(os.path.join(work, REGION_FILE))
+    _check("区域包：区域修改的 region.json kind 为 edit、没有 sources / cellBox，package_images 为空", data["kind"] == "edit" and "sources" not in data and "cellBox" not in data and package_images(work) == [], json.dumps({key: data.get(key) for key in ("kind", "sources")}, ensure_ascii=False))
+
+
+def _agent_flow(temp_root, name, agent):
+    """跑 run_agent + review（blender=None），返回 (level, edit, run_agent 结果, review 退出码或 None, 输出)。"""
+    _, level, edit = _region_fixture(temp_root, name)
+    ran, output = _quiet(lambda: region_edit.run_agent(level, edit, agent, None))
+    code = None
+    if ran:
+        code, more = _quiet(lambda: region_edit.review(level, edit, None))
+        output += more
+    return level, load_edit(level, edit["id"]), ran, code, output
+
+
+ROCK_ADD = {"mesh": "out/rock.glb", "transform": {"position": [114, 104, 2]}, "nav": "walkable"}
+
+
+def _flow_cases(temp_root):
+    level, edit, ran, code, output = _agent_flow(temp_root, "region_flow_ok", FakeEditAgent({"add": [ROCK_ADD], "summary": "加一块石头"}))
+    _check("流程：合法新增 → run_agent 为真、review 返回 0、状态 review、记下 summary 与 checks", ran and code == 0 and edit["status"] == "review" and edit.get("summary") == "加一块石头" and edit.get("checks") and edit.get("agent", {}).get("name") == "FakeEdit", f"{ran} {code} {edit['status']} {output[-800:]}")
+    skipped = [entry for entry in (edit.get("checks") or {}).get("warnings", []) if entry["code"] == "edit.geometry-skipped"]
+    _check("流程：没有 Blender → checks 里有 edit.geometry-skipped 告警（未找到 Blender）", len(skipped) == 1 and "未找到 Blender" in skipped[0]["message"], json.dumps(edit.get("checks"), ensure_ascii=False)[:500])
+    code, output = _quiet(lambda: region_edit.accept(level, edit))
+    _check("流程：accept → 新物件写入 level.json、状态 accepted", code == 0 and "o_e0001_0" in load_level(level.scene).index() and load_edit(level, edit["id"])["status"] == "accepted", output[-800:])
+    _, edit, ran, _, output = _agent_flow(temp_root, "region_flow_error", FakeEditAgent(error="boom"))
+    _check("流程：agent 抛 AgentError → 状态 failed、记下 error", not ran and edit["status"] == "failed" and edit.get("error") == "boom", f"{edit['status']} {output[-500:]}")
+    _, edit, ran, code, output = _agent_flow(temp_root, "region_flow_empty", FakeEditAgent())
+    _check("流程：agent 没写 result.json → review 返回 1、状态 failed", ran and code == 1 and edit["status"] == "failed" and edit.get("error"), f"{code} {edit['status']} {output[-500:]}")
+    _, edit, ran, code, output = _agent_flow(temp_root, "region_flow_locked", FakeEditAgent({"remove": ["straddle"]}))
+    codes = {entry["code"] for entry in (edit.get("checks") or {}).get("errors", [])}
+    _check("流程：删除锁定物件 → review 返回 1、状态 failed、checks 含 edit.locked-touched", code == 1 and edit["status"] == "failed" and "edit.locked-touched" in codes, f"{code} {edit['status']} {codes}")
+    _, edit, ran, code, output = _agent_flow(temp_root, "region_flow_unlock", FakeEditAgent({"unlockRequests": [{"id": "straddle", "reason": "要把它挪进框内"}]}))
+    _check("流程：申请解锁锁定物件 → review 返回 0、状态 needs-unlock、记下申请", code == 0 and edit["status"] == "needs-unlock" and edit.get("unlockRequests", [{}])[0].get("id") == "straddle", f"{code} {edit['status']} {output[-500:]}")
+
+
+def _region_cases(temp_root):
+    _codex_model_cases()
+    _task_text_cases(temp_root)
+    _preview_cases(temp_root)
+    _check_data_cases(temp_root)
+    if not os.path.isfile(HELPER_SOURCE):
+        print("SKIP 区域包用例：tools/region_bpy.py 不存在")
+        return
+    _package_cases(temp_root)
+    _generate_package_cases(temp_root)
+    _flow_cases(temp_root)
+
+
+def _level_cases(temp_root):
+    _parallel_cases(temp_root)
+    _glb_cases(temp_root)
+    _level_rule_cases(temp_root)
+    _classify_cases(temp_root)
+    _begin_cases(temp_root)
+    _accept_cases(temp_root)
+    _merge_error_cases(temp_root)
+    _unlock_cases(temp_root)
+    _dedup_cases(temp_root)
+    _undo_cases(temp_root)
+    _generate_cases(temp_root)
+    _region_cases(temp_root)
+
+
 def _spawn_on_hero(scene): scene["navigation"]["spawn"] = [0, 0, 51.4]
 
 
@@ -301,6 +924,288 @@ def _geometry_cases(temp_root):
     report = run_geometry(_write(temp_root, "geometry_no_jumps", _mutate(_no_jumps)), blender)
     _check("不能跳、safeFall 0.5 → f_side_2 geo.walkable-unreached", report is not None and _has_error(report, "geo.walkable-unreached", "f_side_2"), json.dumps(report and report["errors"], ensure_ascii=False))
     _render_cases(temp_root, blender)
+    _bootstrap_cases(temp_root, blender)
+    _region_blender_cases(temp_root, blender)
+    _level_geometry_cases(temp_root, blender)
+
+
+# ---- 落地几何固化（需要 Blender）----
+BOOTSTRAP_SCRIPT = os.path.join(ROOT, "tools", "level_bootstrap.py")
+BOOTSTRAP_TIMEOUT = 900
+
+
+def _bootstrap(scene_path, blender, *extra):
+    """跑固化入口，返回 (退出码, 输出)。"""
+    process = subprocess.run([sys.executable, BOOTSTRAP_SCRIPT, scene_path, "--blender", blender, *extra], stdin=subprocess.DEVNULL, capture_output=True, timeout=BOOTSTRAP_TIMEOUT)
+    return process.returncode, (process.stdout + process.stderr).decode("utf-8", "replace")
+
+
+def _boxes_close(a, b, tolerance): return all(abs(a[side][i] - b[side][i]) <= tolerance for side in range(2) for i in range(3))
+
+
+def _bootstrap_piece_cases(scene, level_data):
+    objects = level_data["objects"]
+    cell_size = level_data["grid"]["cellSize"]
+    hero = [obj for obj in objects if obj.get("source") == "f_hero"]
+    _check("固化：f_hero（hero）为单个 oversized 物件", len(hero) == 1 and hero[0].get("oversized") is True, json.dumps(hero, ensure_ascii=False)[:300])
+    forms = scene.index("forms")
+    lower = [obj for obj in objects if obj.get("source") == "f_lower"]
+    fits = all(box_of(obj)[1][i] - box_of(obj)[0][i] <= cell_size[i] + 1e-3 for obj in lower for i in range(3))
+    union = aabb_union([box_of(obj) for obj in lower]) if lower else None
+    expected = parts_aabb(scene.form_parts(forms["f_lower"]))
+    _check("固化：f_lower（structure）切成多块、每块不超过一格、并集等于代理体包围盒", len(lower) > 1 and fits and union is not None and _boxes_close(union, expected, 0.2), f"{len(lower)} 块 {fits} {union} {expected}")
+    side = [obj for obj in objects if obj.get("source") == "f_side_1"]
+    expected = parts_aabb(scene.form_parts(forms["f_side_1"]))
+    _check("固化：f_side_1 为单个非 oversized 物件，GLB 包围盒等于代理体包围盒", len(side) == 1 and not side[0].get("oversized") and _boxes_close(box_of(side[0]), expected, 0.2), f"{side} {expected}")
+    far = [obj for obj in objects if obj.get("source", "").startswith("c_far#")]
+    colony = scene.index("colonies")["c_far"]
+    complete = {obj["source"] for obj in far} == {instance["id"] for instance in scene.instances(colony)}
+    shared = len({obj["mesh"] for obj in far}) <= len(colony["templates"])
+    _check("固化：c_far（vista）每个实例一个 oversized 物件，共用模板网格", complete and all(obj.get("oversized") is True for obj in far) and shared, f"{len(far)} 个，网格 {sorted({obj['mesh'] for obj in far})}")
+
+
+def _bootstrap_cases(temp_root, blender):
+    scene_path = _write(temp_root, "bootstrap", BASE)
+    case_dir = os.path.dirname(scene_path)
+    level_file = os.path.join(case_dir, "level", "level.json")
+    code, output = _bootstrap(scene_path, blender)
+    leftovers = [name for name in os.listdir(case_dir) if name.startswith("level.tmp-")]
+    _check("固化：示例退出码 0、写出 level/level.json、不留临时目录", code == 0 and os.path.isfile(level_file) and not leftovers, f"{code} {leftovers} {output[-2000:]}")
+    if not os.path.isfile(level_file):
+        return
+    _check("固化：示例切块全部封闭（未封闭切块 0）", "未封闭切块 0" in output, output[-1000:])
+    errors = [entry for entry in validate_scene(scene_path).errors if entry["code"].startswith("level.") or entry["code"] in ("id.unknown", "id.duplicate")]
+    _check("固化：数据层无 level.* / id.unknown / id.duplicate 错误", not errors, json.dumps(errors, ensure_ascii=False)[:1000])
+    _bootstrap_piece_cases(load_scene(scene_path), _load(level_file))
+    before = open(level_file, "rb").read()
+    code, output = _bootstrap(scene_path, blender)
+    _check("固化：level/ 已存在且不加 --force → 退出码 1、level.json 不变", code == 1 and open(level_file, "rb").read() == before, f"{code} {output[-500:]}")
+    code, output = _bootstrap(scene_path, blender, "--force")
+    _check("固化：加 --force 重新固化 → 退出码 0", code == 0, output[-2000:])
+
+
+# ---- 区域修改（需要 Blender 与 tools/region_bpy.py）----
+REGION_EDIT_TIMEOUT = 600
+# inside 抬高 1 米、删除 inside2、在框内空地新增一个 2 米方块。
+REGION_EDIT_CODE = """region.get("inside").location.z += 1
+region.remove("inside2")
+bpy.ops.mesh.primitive_cube_add(size=2, location=(104, 116, 1))
+region.add(bpy.context.object, "walkable")"""
+
+
+def _patch_kind(item):
+    if item["before"] is None:
+        return "add"
+    if item["after"] is None:
+        return "remove"
+    return "modify"
+
+
+def _run_region_script(level, edit, blender, code):
+    """取出区域包，把 code 填进 edit.py 模板后用运行脚本执行。返回 (work 目录, 退出码, 输出)。"""
+    work = export_package(level, edit, blender)
+    script = os.path.join(work, SCRIPT_FILE)
+    with open(script, encoding="utf-8") as handle:
+        text = handle.read().replace("# ---- 在这里修改 ----", code)
+    with open(script, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    command = ["cmd", "/c", RUN_COMMAND] if os.name == "nt" else RUN_COMMAND.split()
+    process = subprocess.run(command, cwd=work, stdin=subprocess.DEVNULL, capture_output=True, timeout=REGION_EDIT_TIMEOUT)
+    return work, process.returncode, (process.stdout + process.stderr).decode("utf-8", "replace")
+
+
+BLEND_EDIT_CODE = """import bpy
+bpy.data.objects["inside"].location.z += 1
+exec(compile(bpy.data.texts["export_region"].as_string(), "export_region", "exec"))
+"""
+
+
+def _region_blend_cases(level, blender):
+    """手工出口：生成 region.blend，打开后移动一个物件并运行内嵌的导出脚本。"""
+    edit = begin(level, MODE_BOX, EDIT_BOX)
+    work = export_package(level, edit, blender)
+    blend, output = _quiet(lambda: region_edit.build_blend(work, blender))
+    _check("区域 Blender：生成 region.blend", blend is not None and os.path.isfile(blend), output[-1500:])
+    if blend is None:
+        reject(level, edit)
+        return
+    process = subprocess.run([blender, "-b", blend, "--python-expr", BLEND_EDIT_CODE], stdin=subprocess.DEVNULL, capture_output=True, timeout=REGION_EDIT_TIMEOUT)
+    result = region_edit.load_result(level, edit) or {}
+    modified = [item["id"] for item in result.get("modify", [])]
+    _check("区域 Blender：打开 region.blend 上移 inside 并运行 export_region → 只有 inside 被修改", modified == ["inside"] and not result.get("add") and not result.get("remove") and not merge(level, edit, result).report.errors, (process.stdout + process.stderr).decode("utf-8", "replace")[-1500:])
+    reject(level, edit)
+
+
+def _region_blender_cases(temp_root, blender):
+    if not os.path.isfile(HELPER_SOURCE):
+        print("SKIP 区域修改 Blender 用例：tools/region_bpy.py 不存在")
+        return
+    scene_path, level = _level(temp_root, "region_blender")
+    edit = begin(level, MODE_BOX, EDIT_BOX, prompt=REGION_PROMPT)
+    work, returncode, output = _run_region_script(level, edit, blender, REGION_EDIT_CODE)
+    result = region_edit.load_result(level, edit)
+    _check("区域 Blender：运行脚本退出码 0、写出 result.json", returncode == 0 and result is not None, output[-2000:])
+    if result is None:
+        return
+    merged = merge(level, edit, result)
+    kinds = sorted(_patch_kind(item) for item in merged.patch)
+    _check("区域 Blender：合并 0 错误，恰好新增、删除、修改各一条", not merged.report.errors and kinds == ["add", "modify", "remove"], f"{_codes(merged)} {kinds}")
+    modified = next((item for item in merged.patch if _patch_kind(item) == "modify"), None)
+    raised = modified is not None and all(abs(modified["after"]["aabb"][side][2] - modified["before"]["aabb"][side][2] - 1) <= 1e-3 for side in ("min", "max"))
+    _check("区域 Blender：被改物件的 aabb 抬高 1 米", raised, json.dumps(modified, ensure_ascii=False)[:500])
+    _check("区域 Blender：检查图 work/renders/after_iso_a.png 存在", os.path.isfile(os.path.join(work, RENDER_DIR, "after_iso_a.png")))
+    code, output = _quiet(lambda: region_edit.review(level, edit, blender))
+    renders = os.path.join(edit_dir(level, edit["id"]), RENDER_DIR)
+    _check("区域 Blender：review 返回 0，对比图 before_top / after_top 存在", code == 0 and all(os.path.isfile(os.path.join(renders, f"{name}_top.png")) for name in ("before", "after")), output[-2000:])
+    code, output = _quiet(lambda: region_edit.accept(level, edit))
+    errors = [entry for entry in validate_scene(scene_path).errors if entry["code"].startswith("level.")]
+    _check("区域 Blender：accept 成功、数据层无 level.* 错误", code == 0 and not errors, output[-1000:] + json.dumps(errors, ensure_ascii=False)[:1000])
+    _region_blend_cases(level, blender)
+    edit = begin(level, MODE_BOX, EDIT_BOX, prompt=REGION_PROMPT)
+    outside = [EDIT_BOX["max"][0] + 20, EDIT_BOX["max"][1], EDIT_BOX["max"][2]]
+    _, returncode, output = _run_region_script(level, edit, blender, f'bpy.ops.mesh.primitive_cube_add(size=2, location={outside})\nregion.add(bpy.context.object, "blocked")')
+    _check("区域 Blender：新物体超出允许范围 → 导出报错、退出码非 0、不写 result.json", returncode != 0 and "超出允许范围" in output and region_edit.load_result(level, edit) is None, f"{returncode} {output[-1500:]}")
+    _generate_blender_cases(temp_root, blender)
+
+
+# 改造 gen_a（拉高），新建一个带 source 的替代物并删除 gen_a2。
+GENERATE_EDIT_CODE = """region.get("gen_a").scale.z = 1.2
+bpy.ops.mesh.primitive_cube_add(size=2, location=(10, 0, 7))
+region.add(bpy.context.object, "blocked", source="f_lower")
+region.remove("gen_a2")"""
+# 删掉两件粗层，新建一件没写 source 的、一件中心落在 +X 邻格的。
+GENERATE_BAD_CODE = """region.remove("gen_a")
+region.remove("gen_a2")
+bpy.ops.mesh.primitive_cube_add(size=2, location=(10, 0, 7))
+region.add(bpy.context.object, "blocked", name="no_source")
+bpy.ops.mesh.primitive_cube_add(size=2, location=(17, 0, 7))
+region.add(bpy.context.object, "blocked", name="outside", source="f_lower")"""
+
+
+def _generate_blender_cases(temp_root, blender):
+    _, level = _level(temp_root, "generate_blender", GEN_SPECS)
+    edit = begin(level, MODE_CELL, cell=GEN_CELL, kind=KIND_GENERATE)
+    _, returncode, output = _run_region_script(level, edit, blender, "")
+    _check("生成 Blender：粗层原样留着 → 导出报错（逐条列出）、不写 result.json", returncode != 0 and "粗层物件 gen_a 还原样留着" in output and "粗层物件 gen_a2 还原样留着" in output and region_edit.load_result(level, edit) is None, f"{returncode} {output[-1500:]}")
+    _, returncode, output = _run_region_script(level, edit, blender, GENERATE_EDIT_CODE)
+    result = region_edit.load_result(level, edit) or {}
+    adds = result.get("add", [])
+    _check("生成 Blender：改造原件 + 新建带 source 的替代物 → 导出成功，只有 add（2 件、都带 source）与 remove（全部原件）", returncode == 0 and len(adds) == 2 and all(item.get("source") == "f_lower" for item in adds) and sorted(result.get("remove", [])) == GEN_REMOVE and not result.get("modify"), f"{returncode} {json.dumps(result, ensure_ascii=False)[:600]} {output[-1500:]}")
+    if adds:
+        merged = merge(level, edit, result)
+        _check("生成 Blender：导出结果合并 0 错误", not merged.report.errors, f"实际：{_codes(merged)}")
+    _, returncode, output = _run_region_script(level, edit, blender, GENERATE_BAD_CODE)
+    _check("生成 Blender：新物体没写 source、中心出格 → 两条都报出、不写 result.json", returncode != 0 and "no_source 没有写 source" in output and "outside 的包围盒中心" in output and region_edit.load_result(level, edit) is None, f"{returncode} {output[-1500:]}")
+
+
+# ---- 区域修改的几何层检查（需要 Blender）----
+UNIT = "meshes/unit.glb"
+UNIT_GLB = _box_glb([-0.5, -0.5, 0], [0.5, 0.5, 1])
+GEO_BOUNDS = {"min": [0, 0, -10], "max": [96, 64, 30]}
+# 出生点所在的地板 A — box 内的地板 B — 地板 C 连成通路；东墙在 box 内的封闭小房间；跨出 box、只靠 box 内柱子支撑的平台。
+GEO_PIECES = [
+    ("floor_a", [0, 0, -0.5], [10, 10, 0], "walkable"),
+    ("floor_b", [10, 0, -0.5], [20, 10, 0], "walkable"),
+    ("floor_c", [20, 0, -0.5], [30, 10, 0], "walkable"),
+    ("room_floor", [40, 0, -0.5], [50, 10, 0], "walkable"),
+    ("room_west", [40, 0, 0], [40.5, 10, 3], "blocked"),
+    ("room_east", [49.5, 0, 0], [50, 10, 3], "blocked"),
+    ("room_south", [40, 0, 0], [50, 0.5, 3], "blocked"),
+    ("room_north", [40, 9.5, 0], [50, 10, 3], "blocked"),
+    ("room_ceiling", [40, 0, 3], [50, 10, 3.5], "blocked"),
+    ("platform", [60, 0, 4], [72, 6, 4.5], "walkable"),
+    ("pillar", [62, 2, 0], [63, 3, 4], "blocked"),
+]
+PATH_BOX = {"min": [10, -1, -2], "max": [20, 11, 6]}
+ROOM_BOX = {"min": [48, -1, -1], "max": [52, 11, 4]}
+PILLAR_BOX = {"min": [61, 1, -1], "max": [65, 5, 5]}
+
+
+def _unit_transform(low, high): return {"position": [(low[0] + high[0]) / 2, (low[1] + high[1]) / 2, low[2]], "scale": [high[i] - low[i] for i in range(3)]}
+
+
+def _unit_add(low, high, nav): return {"mesh": "unit.glb", "transform": _unit_transform(low, high), "nav": nav}
+
+
+# 悬空方块、放在地板 B 上的方块、60° 的 walkable 斜板、紧挨通路的 walkable 板、高出地板 B 3 米走不上去的 walkable 板。
+PATH_ADDS = [
+    _unit_add([16, 7, 3], [17, 8, 4], "blocked"),
+    _unit_add([16, 2, 0], [17, 3, 1], "blocked"),
+    {"mesh": "unit.glb", "transform": {"position": [15, 5, 1], "scale": [3, 3, 0.2], "rotationDeg": [0, 60, 0]}, "nav": "walkable"},
+    _unit_add([12, 10, -0.5], [18, 11, 0], "walkable"),
+    _unit_add([11, 1, 2.5], [13, 3, 3], "walkable"),
+]
+
+
+def _geometry_level(temp_root):
+    """示例场景副本：范围缩小到 GEO_BOUNDS、出生点在地板 A 上、角色不能跳；level/ 为 GEO_PIECES。"""
+    scene = copy.deepcopy(BASE)
+    scene["meta"]["bounds"] = GEO_BOUNDS
+    scene["navigation"] = {"character": {"maxSlopeDeg": 45, "stepHeight": 0.5, "safeFall": 0.5}, "spawn": [5, 5, 1]}
+    scene = load_scene(_write(temp_root, "level_geometry", scene, files={f"level/{UNIT}": UNIT_GLB}))
+    level = Level(scene, new_level_data(scene))
+    for obj_id, low, high, nav in GEO_PIECES:
+        transform = _unit_transform(low, high)
+        level.data["objects"].append(_obj(level, obj_id, transform["position"], mesh=UNIT, scale=transform["scale"], nav=nav))
+    level.save()
+    return level
+
+
+def _begin_geometry(level, box, result):
+    """取出 box、在 work/ 写入 unit.glb 与 result.json。"""
+    edit = begin(level, MODE_BOX, box)
+    _write_bytes(os.path.join(work_dir(level, edit["id"]), "unit.glb"), UNIT_GLB)
+    _write_bytes(os.path.join(work_dir(level, edit["id"]), RESULT_FILE), json.dumps(result).encode("utf-8"))
+    return edit
+
+
+def _geometry_report(level, box, result, blender):
+    """合并后跑几何检查再丢弃修改，返回 (editId, 报告字典)。"""
+    edit = _begin_geometry(level, box, result)
+    merged = merge(level, edit, result)
+    if not merged.report.errors:
+        region_edit.geometry_check(level, edit, merged, blender)
+    reject(level, edit)
+    return edit["id"], merged.report.to_dict()
+
+
+def _targets(report, code): return [entry["target"] for key in ("errors", "warnings", "info") for entry in report[key] if entry["code"] == code]
+
+
+def _entries(report): return json.dumps(report["errors"] + report["warnings"] + report["info"], ensure_ascii=False)[:1500]
+
+
+def _points(report, code): return [point for key in ("errors", "warnings", "info") for entry in report[key] if entry["code"] == code for point in entry.get("points", [])]
+
+
+def _level_geometry_cases(temp_root, blender):
+    level = _geometry_level(temp_root)
+    edit_id, report = _geometry_report(level, PATH_BOX, {"add": PATH_ADDS}, blender)
+    added = [f"o_{edit_id}_{index}" for index in range(len(PATH_ADDS))]
+    detached = _targets(report, "edit.object-detached")
+    _check("几何检查：新增悬空方块 → edit.object-detached；放在地板上的方块没有", not report["errors"] and added[0] in detached and added[1] not in detached, _entries(report))
+    _check("几何检查：新增 60° 的 walkable 斜板 → geo.walkable-not-standable", added[2] in _targets(report, "geo.walkable-not-standable"), _entries(report))
+    walkable = _targets(report, "geo.walkable-not-standable") + _targets(report, "geo.walkable-unreached")
+    _check("几何检查：紧挨通路的 walkable 板 → 没有 geo.walkable-*", added[3] not in walkable, _entries(report))
+    _check("几何检查：走不上去的 walkable 板 → geo.walkable-unreached", added[4] in _targets(report, "geo.walkable-unreached"), _entries(report))
+    _, report = _geometry_report(level, PATH_BOX, {"remove": ["floor_b"]}, blender)
+    _check("几何检查：删除通路中间的地板 B → edit.nav-regressed；露天处不报 edit.leak-new", _targets(report, "edit.nav-regressed") and not _targets(report, "edit.leak-new"), _entries(report))
+    points = _points(report, "edit.nav-regressed")
+    _check("几何检查：edit.nav-regressed 带位置，每个元素有 3 个坐标的 at、不超过 20 个", points and len(points) <= 20 and all(len(point["at"]) == 3 for point in points), _entries(report))
+    _, report = _geometry_report(level, PATH_BOX, {"modify": [{"id": "floor_b", "nav": "auto"}]}, blender)
+    codes = set(_targets(report, "edit.object-detached") + _targets(report, "edit.leak-new") + _targets(report, "edit.nav-regressed"))
+    _check("几何检查：只改 nav → 没有 edit.object-detached / edit.leak-new / edit.nav-regressed", not report["errors"] and not codes and not _targets(report, "edit.geometry-skipped"), _entries(report))
+    _, report = _geometry_report(level, ROOM_BOX, {"remove": ["room_east"]}, blender)
+    _check("几何检查：删除封闭房间的东墙 → edit.leak-new", _targets(report, "edit.leak-new"), _entries(report))
+    points = _points(report, "edit.leak-new")
+    _check("几何检查：edit.leak-new 带位置，每个元素有 at（眼点）与 to（射出方向）、不超过 20 个", points and len(points) <= 20 and all(len(point["at"]) == 3 and len(point["to"]) == 3 for point in points), _entries(report))
+    _, report = _geometry_report(level, ROOM_BOX, {"add": [_unit_add([48.5, 4, 0], [49.4, 5, 1], "blocked")]}, blender)
+    _check("几何检查：只在房间里新增物件 → 没有 edit.leak-new", not report["errors"] and not _targets(report, "edit.leak-new"), _entries(report))
+    edit = _begin_geometry(level, PILLAR_BOX, {"remove": ["pillar"], "summary": "拆掉柱子"})
+    code, output = _quiet(lambda: region_edit.review(level, edit, blender))
+    saved = load_edit(level, edit["id"])
+    detached = [entry["target"] for entry in (saved.get("checks") or {}).get("warnings", []) if entry["code"] == "edit.object-detached"]
+    _check("几何检查：删除支撑平台的柱子 → review 返回 0、状态 review、checks 里 edit.object-detached 指向平台", code == 0 and saved["status"] == "review" and "platform" in detached and "edit.object-detached" in output, f"{code} {saved['status']} {detached} {output[-1500:]}")
 
 
 # ---- 工作台（TestClient，示例目录的临时副本）----
@@ -801,6 +1706,439 @@ def _asset_cases(temp_root):
     _asset_design_cases(client, scene_path, moss_id, structure)
 
 
+# ---- 工作台：关卡视口 ----
+FAKE_BLENDER = "blender-not-installed"  # 不存在的 Blender：agent 任务照常跑，几何检查与对比图记为没有运行
+LEVEL_JOB_TIMEOUT = 60
+
+
+class BlockingEditAgent(FakeEditAgent):
+    """edit 一直等到 release 被设置，用来观察任务运行中的接口行为。"""
+    name = "BlockingEdit"
+
+    def __init__(self, result):
+        super().__init__(result)
+        self.release = threading.Event()
+
+    def edit(self, prompt, workdir, images=()):
+        self.release.wait(LEVEL_JOB_TIMEOUT)
+        super().edit(prompt, workdir, images)
+
+
+class ExplodingEditAgent(BoardAgent):
+    """edit 抛出 AgentError 以外的异常，模拟任务线程里的意外。"""
+    name = "ExplodingEdit"
+
+    def edit(self, prompt, workdir, images=()): raise RuntimeError("kaboom")
+
+
+def _level_client(temp_root, name, blender=None, agent=None, specs=BOX_SPECS):
+    """有 level/ 的场景副本上的 TestClient，返回 (client, bench)。blender 为 FAKE_BLENDER 时只改 bench.blender，让工作台认为有 Blender。"""
+    from fastapi.testclient import TestClient
+    from workbench.server import create_app
+    scene_path, _ = _level(temp_root, name, specs)
+    app = create_app(scene_path, None if blender == FAKE_BLENDER else blender, agent)
+    if blender == FAKE_BLENDER:
+        app.state.bench.blender = blender
+    return TestClient(app), app.state.bench
+
+
+def _edit_detail(client, edit_id): return client.get(f"/api/level/edits/{edit_id}").json()
+
+
+def _wait_edit(client, edit_id, timeout=LEVEL_JOB_TIMEOUT):
+    """轮询修改详情直到没有运行中的任务。"""
+    deadline = time.time() + timeout
+    detail = _edit_detail(client, edit_id)
+    while detail["job"] and detail["job"]["running"] and time.time() < deadline:
+        time.sleep(0.05)
+        detail = _edit_detail(client, edit_id)
+    return detail
+
+
+def _create_edit(client, **body): return client.post("/api/level/edits", json={"mode": "box", "box": EDIT_BOX, "prompt": REGION_PROMPT, "agent": False, **body})
+
+
+def _level_view_cases(temp_root):
+    client, _ = _workbench_client(temp_root, "workbench_no_level")
+    state, payload = client.get("/api/state").json(), client.get("/api/level").json()
+    _check("关卡视口：没有 level 的场景 → state.level.exists 与 /api/level.exists 都为 false、没有 Blender 与 agent", state.get("level") == {"exists": False} and payload["exists"] is False and payload["tools"] == {"blender": False, "agent": False, "agentName": None} and payload["bootstrap"] == {"running": False, "error": None}, json.dumps(payload, ensure_ascii=False)[:300])
+    response = client.post("/api/level/bootstrap")
+    _check("关卡视口：没有 Blender 时固化 → 409", response.status_code == 409 and "Blender" in response.json()["error"], response.text)
+    client, _ = _level_client(temp_root, "workbench_level_view")
+    state, payload = client.get("/api/state").json(), client.get("/api/level").json()
+    _check("关卡视口：有 level 的场景 → state.level.exists 为 true、payload 无错误、物件数与 level.json 一致、没有修改", state.get("level") == {"exists": True} and payload["exists"] and payload["error"] is None and len(payload["objects"]) == len(BOX_SPECS) and payload["edits"] == [], json.dumps(payload, ensure_ascii=False)[:300])
+    _check("关卡视口：场景信息 bounds / grid / settings / 出生点 / 角色身高", payload["bounds"] == BASE["meta"]["bounds"] and len(payload["grid"]["cellSize"]) == 3 and set(payload["settings"]) == {"snap", "minBox", "maxBox", "contextMargin"} and payload["spawn"] == BASE["navigation"]["spawn"] and payload["characterHeight"] == BASE["meta"]["scale"]["characterHeight"] and payload["version"].isdigit(), json.dumps({key: payload[key] for key in ("bounds", "grid", "settings", "spawn", "characterHeight", "version")}, ensure_ascii=False)[:400])
+    obj = payload["objects"][0]
+    matrix_ok = len(obj["matrix"]) == 4 and all(len(row) == 4 for row in obj["matrix"]) and obj["matrix"][3] == [0, 0, 0, 1]
+    response = client.get(obj["mesh"]) if obj["mesh"] else None
+    _check("关卡视口：物件带 4×4 matrix、aabb、可 GET 的 mesh 地址", matrix_ok and obj["name"] == obj["id"] and set(obj["aabb"]) == {"min", "max"} and response is not None and response.status_code == 200, json.dumps(obj, ensure_ascii=False)[:300])
+    _check("关卡视口：oversized 标记原样给出", next(item for item in payload["objects"] if item["id"] == "big")["oversized"] is True and obj["oversized"] is False)
+    response = client.post("/api/level/bootstrap")
+    _check("关卡视口：level 已存在时固化 → 409", response.status_code == 409 and "已经存在" in response.json()["error"], response.text)
+    with open(os.path.join(client.app.state.bench.dir, "level", "level.json"), "w", encoding="utf-8") as handle:
+        handle.write("{")
+    payload = client.get("/api/level").json()
+    _check("关卡视口：level.json 读不出 → exists 为 true、error 非空、objects 与 edits 为空", payload["exists"] and payload["error"] and payload["objects"] == [] and payload["edits"] == [], json.dumps(payload, ensure_ascii=False)[:300])
+    response = client.post("/api/level/edits", json={"mode": "box", "box": EDIT_BOX, "prompt": "x", "agent": False})
+    _check("关卡视口：level.json 无效时取出 → 409", response.status_code == 409, response.text)
+
+
+def _level_preview_cases(temp_root):
+    client, _ = _level_client(temp_root, "workbench_level_preview")
+    body = client.post("/api/level/preview", json={"mode": "box", "box": EDIT_BOX}).json()
+    counts = body["counts"]
+    _check("选区预演：框选 → identities 与 counts 一致、inside 可改、straddle 锁定、far 不在区域包内", body["identities"].get("inside") == "editable" and body["identities"].get("straddle") == "locked" and "far" not in body["identities"] and body["error"] is None and counts == {kind: list(body["identities"].values()).count(kind) for kind in ("editable", "locked", "context")} and counts["editable"] >= 2, json.dumps(body, ensure_ascii=False)[:400])
+    small = {"min": [109, 109, 0], "max": [111, 111, 3]}
+    body = client.post("/api/level/preview", json={"mode": "box", "box": small}).json()
+    _check("选区预演：边长过小 → error 非空但仍有 identities", body["error"] and "inside" in body["identities"] and body["box"] == small, json.dumps(body, ensure_ascii=False)[:300])
+    response = client.post("/api/level/preview", json={"mode": "box", "box": {"min": [0, 0, 0]}})
+    _check("选区预演：box 缺字段 → 400", response.status_code == 400, response.text)
+    response = client.post("/api/level/preview", json={"mode": "box", "box": {"min": [0, 0, 0], "max": [0, 8, 8]}})
+    _check("选区预演：min 不小于 max → 400", response.status_code == 400, response.text)
+    response = client.post("/api/level/preview", json={"mode": "box", "box": {"min": [0, 0, 0], "max": [True, 8, 8]}})
+    _check("选区预演：坐标是布尔值 → 400", response.status_code == 400, response.text)
+    response = client.post("/api/level/preview", json={"mode": "cell"})
+    _check("选区预演：mode 只接受 box / pick → 400", response.status_code == 400, response.text)
+    body = client.post("/api/level/preview", json={"mode": "pick", "picked": "inside"}).json()
+    _check("选区预演：点选 → 被选物件为 editable、box 取它的 aabb", body["identities"].get("inside") == "editable" and body["counts"]["editable"] == 1 and body["error"] is None, json.dumps(body, ensure_ascii=False)[:300])
+    response = client.post("/api/level/preview", json={"mode": "pick", "picked": "missing"})
+    _check("选区预演：点选的物件不存在 → 400", response.status_code == 400, response.text)
+    _, level = _level(temp_root, "level_preview_direct")
+    result = preview_selection(level, MODE_BOX, EDIT_BOX)
+    _check("选区预演：不落盘（没有 edits/ 目录）、返回 mode / box / identities / error", not os.path.isdir(os.path.join(level.dir, "edits")) and result["mode"] == MODE_BOX and result["error"] is None and result["identities"] == classify(level, {"id": "", "mode": MODE_BOX, "box": EDIT_BOX, "unlocked": []}), str(result)[:300])
+    begin(level, MODE_BOX, EDIT_BOX)
+    result = preview_selection(level, MODE_BOX, {"min": [118, 100, 0], "max": [130, 112, 8]})
+    _check("选区预演：与进行中的修改冲突 → error 说明冲突、identities 照常给出", result["error"] and "冲突" in result["error"] and result["identities"], str(result)[:300])
+
+
+def _level_manual_cases(temp_root):
+    client, bench = _level_client(temp_root, "workbench_level_manual")
+    response = _create_edit(client)
+    body = response.json()
+    edit_id = body["edit"]["id"]
+    detail = _wait_edit(client, edit_id)
+    _check("手工路径：取出 → 返回 {level, edit}、任务 package 结束、状态 draft、workDir 下有 region.json", response.status_code == 200 and edit_id == "e0001" and body["level"]["edits"][0]["id"] == edit_id and detail["job"]["kind"] == "package" and detail["job"]["error"] is None and detail["status"] == "draft" and os.path.isfile(os.path.join(detail["workDir"], REGION_FILE)) and detail["blend"] is None, json.dumps(detail, ensure_ascii=False)[:500])
+    _check("手工路径：草稿的详情 → identities、没有 changes / checks、不可比较、不可撤销、没有 result", detail["identities"].get("inside") == "editable" and detail["changes"] is None and detail["counts"] is None and detail["checks"] is None and detail["comparable"] is False and detail["canUndo"] is False and detail["hasResult"] is False and detail["interrupted"] is False and detail["prompt"] == REGION_PROMPT, json.dumps(detail, ensure_ascii=False)[:500])
+    response = client.post(f"/api/level/edits/{edit_id}/review")
+    _check("手工路径：还没有 result.json 就审阅 → 409", response.status_code == 409 and "result.json" in response.json()["error"], response.text)
+    response = client.post(f"/api/level/edits/{edit_id}/accept")
+    _check("手工路径：草稿不能接受 → 409", response.status_code == 409, response.text)
+    _write_bytes(os.path.join(detail["workDir"], "out", "rock.glb"), ROCK_GLB)
+    _write_bytes(os.path.join(detail["workDir"], RESULT_FILE), json.dumps({"add": [ROCK_ADD], "remove": ["inside"], "summary": "换成石头"}, ensure_ascii=False).encode("utf-8"))
+    response = client.post(f"/api/level/edits/{edit_id}/review")
+    detail = _wait_edit(client, edit_id)
+    changes = {item["id"]: item for item in detail["changes"] or []}
+    added = changes.get("o_e0001_0", {})
+    _check("手工路径：审阅 → 状态 review、changes 为新增 + 删除、counts 正确、可比较、summary 记下", response.status_code == 200 and detail["status"] == "review" and set(changes) == {"o_e0001_0", "inside"} and detail["counts"] == {"added": 1, "modified": 0, "removed": 1} and detail["comparable"] and detail["summary"] == "换成石头" and detail["hasResult"], json.dumps(detail, ensure_ascii=False)[:600])
+    _check("手工路径：新增物件的 mesh 还在 work/ 里 → 地址可 GET；删除物件 after 为 null、before 带 mesh", added.get("kind") == "added" and added["before"] is None and client.get(added["after"]["mesh"]).status_code == 200 and changes["inside"]["kind"] == "removed" and changes["inside"]["after"] is None and changes["inside"]["before"]["mesh"], json.dumps(changes, ensure_ascii=False)[:600])
+    warnings = {entry["code"]: entry for entry in (detail["checks"] or {}).get("warnings", [])}
+    _check("手工路径：checks 条目带中文标题、points 缺省为 []（没有 Blender → edit.geometry-skipped）", warnings.get("edit.geometry-skipped", {}).get("title") == "几何检查没有运行" and warnings["edit.geometry-skipped"]["points"] == [] and detail["renders"] is None, json.dumps(detail["checks"], ensure_ascii=False)[:400])
+    before = len(client.get("/api/level").json()["objects"])
+    response = client.post(f"/api/level/edits/{edit_id}/accept")
+    body = response.json()
+    detail = body["edit"]
+    objects = {obj["id"]: obj for obj in body["level"]["objects"]}
+    _check("手工路径：接受 → 状态 accepted、物件数不变（加一减一）、新物件进了 level、inside 没了、canUndo 为 true", response.status_code == 200 and detail["status"] == "accepted" and len(objects) == before and "o_e0001_0" in objects and "inside" not in objects and detail["canUndo"] and detail["undoBlocked"] is None and detail["comparable"], json.dumps(detail, ensure_ascii=False)[:400])
+    changes = {item["id"]: item for item in detail["changes"]}
+    _check("手工路径：已接受的 changes 取 patch，新物件的 mesh 指向 level/meshes 且可 GET", set(changes) == {"o_e0001_0", "inside"} and "/level/meshes/" in changes["o_e0001_0"]["after"]["mesh"] and client.get(changes["o_e0001_0"]["after"]["mesh"]).status_code == 200, json.dumps(changes, ensure_ascii=False)[:400])
+    other = _create_edit(client, box={"min": [100, 100, 0], "max": [120, 120, 16]})
+    _check("手工路径：与已接受的修改不冲突，但同一区域再取出可以（已接受的不算进行中）", other.status_code == 200, other.text)
+    response = client.post(f"/api/level/edits/{edit_id}/undo")
+    body = response.json()
+    objects = {obj["id"] for obj in body["level"]["objects"]}
+    _check("手工路径：撤销 → 状态 undone、inside 恢复、新物件移除", response.status_code == 200 and body["edit"]["status"] == "undone" and "inside" in objects and "o_e0001_0" not in objects and body["edit"]["canUndo"] is False, json.dumps(body["edit"], ensure_ascii=False)[:300])
+    response = client.post(f"/api/level/edits/{edit_id}/undo")
+    _check("手工路径：再次撤销 → 409", response.status_code == 409, response.text)
+    second = other.json()["edit"]["id"]
+    _wait_edit(client, second)
+    response = client.post(f"/api/level/edits/{second}/reject")
+    _check("手工路径：丢弃草稿 → 状态 rejected", response.status_code == 200 and response.json()["edit"]["status"] == "rejected", response.text)
+    _check("手工路径：不存在的修改 → 404", client.get("/api/level/edits/e9999").status_code == 404 and client.post("/api/level/edits/e9999/accept").status_code == 404)
+    edit = load_edit(load_level(load_scene(bench.scene_path)), second)
+    edit["status"] = "running"
+    with open(os.path.join(edit_dir(load_level(load_scene(bench.scene_path)), second), "edit.json"), "w", encoding="utf-8") as handle:
+        json.dump(edit, handle, ensure_ascii=False)
+    detail = _edit_detail(client, second)
+    _check("手工路径：edit.json 的状态是 running 而本进程没有任务 → interrupted 为 true", detail["status"] == "running" and detail["interrupted"] is True and detail["job"] is not None, json.dumps(detail, ensure_ascii=False)[:300])
+    response = client.post(f"/api/level/edits/{second}/run")
+    _check("手工路径：中断的修改没有 agent 时重新运行 → 409", response.status_code == 409, response.text)
+
+
+def _level_request_cases(temp_root):
+    client, _ = _level_client(temp_root, "workbench_level_requests")
+    response = _create_edit(client, agent=True)
+    _check("请求检查：没有 Blender 与 agent 时 agent 修改 → 409（说明缺 Blender）、没有取出", response.status_code == 409 and "Blender" in response.json()["error"] and client.get("/api/level").json()["edits"] == [], response.text)
+    response = _create_edit(client, agent=True, prompt="   ")
+    _check("请求检查：prompt 为空时 agent 修改 → 400", response.status_code == 400 and "怎么改" in response.json()["error"], response.text)
+    client, bench = _level_client(temp_root, "workbench_level_requests_blender")
+    bench.blender = FAKE_BLENDER
+    response = _create_edit(client, agent=True)
+    _check("请求检查：有 Blender 没有 agent → 409（说明缺 Codex）", response.status_code == 409 and "Codex" in response.json()["error"], response.text)
+    response = _create_edit(client, mode="box", box={"min": [0, 0, 0]})
+    _check("请求检查：取出时 box 缺字段 → 409（EditError）、没有留下修改", response.status_code == 409 and client.get("/api/level").json()["edits"] == [], response.text)
+    response = _create_edit(client, mode="cell")
+    _check("请求检查：mode 不是 box / pick → 400", response.status_code == 400, response.text)
+    response = client.post("/api/level/edits/e0001/unlock", json={"ids": []})
+    _check("请求检查：解锁 ids 为空 → 400", response.status_code == 400 and "至少同意一个" in response.json()["error"], response.text)
+    response = client.post("/api/level/edits/e0001/unlock", json={"ids": ["straddle"]})
+    _check("请求检查：不存在的修改解锁 → 404", response.status_code == 404, response.text)
+    _create_edit(client)
+    response = client.post("/api/level/edits/e0001/unlock", json={"ids": ["straddle"]})
+    _check("请求检查：状态不是 needs-unlock 时解锁 → 409", response.status_code == 409, response.text)
+
+
+def _level_agent_cases(temp_root, blender):
+    """用 FakeEditAgent 走完整的后台流程；没有 Blender 时用不存在的路径，几何检查与对比图记为没有运行。"""
+    ok = {"add": [ROCK_ADD], "summary": "加一块石头"}
+    client, _ = _level_client(temp_root, "workbench_level_agent_ok", blender, FakeEditAgent(ok))
+    body = _create_edit(client, agent=True).json()
+    edit_id = body["edit"]["id"]
+    detail = _wait_edit(client, edit_id)
+    _check("agent 任务：成功 → 任务 agent 结束无错误、状态 review、summary 与 agent 记下、有 changes", detail["status"] == "review" and detail["job"]["kind"] == "agent" and detail["job"]["error"] is None and detail["job"]["phase"] and detail["summary"] == "加一块石头" and detail["counts"] == {"added": 1, "modified": 0, "removed": 0} and detail["log"] is None, json.dumps(detail, ensure_ascii=False)[:600])
+    if blender and blender != FAKE_BLENDER:
+        _check("agent 任务：有 Blender → 渲染出对比图地址、两组视图都有", detail["renders"] and set(detail["renders"]) == {"before", "after"} and detail["renders"]["after"].get("top"), json.dumps(detail["renders"], ensure_ascii=False)[:300])
+    response = client.post(f"/api/level/edits/{edit_id}/accept")
+    _check("agent 任务：接受 → accepted", response.status_code == 200 and response.json()["edit"]["status"] == "accepted", response.text)
+    client, _ = _level_client(temp_root, "workbench_level_agent_fail", blender, FakeEditAgent(error="boom"))
+    detail = _wait_edit(client, _create_edit(client, agent=True).json()["edit"]["id"])
+    _check("agent 任务：agent 失败 → 状态 failed、error 为 boom、任务无异常", detail["status"] == "failed" and detail["error"] == "boom" and detail["job"]["error"] is None, json.dumps(detail, ensure_ascii=False)[:400])
+    client, _ = _level_client(temp_root, "workbench_level_agent_explode", blender, ExplodingEditAgent())
+    detail = _wait_edit(client, _create_edit(client, agent=True).json()["edit"]["id"])
+    _check("agent 任务：线程里出现意外异常 → 任务 error 非空、状态 failed、edit.error 记下", detail["status"] == "failed" and detail["error"] == "kaboom" and detail["job"]["error"] == "kaboom" and detail["job"]["running"] is False, json.dumps(detail, ensure_ascii=False)[:400])
+    client, _ = _level_client(temp_root, "workbench_level_agent_empty", blender, FakeEditAgent())
+    detail = _wait_edit(client, _create_edit(client, agent=True).json()["edit"]["id"])
+    _check("agent 任务：没有产出 result.json → 状态 failed、error 非空", detail["status"] == "failed" and detail["error"] and detail["hasResult"] is False, json.dumps(detail, ensure_ascii=False)[:300])
+    request = {"unlockRequests": [{"id": "straddle", "reason": "要把它挪进框内"}]}
+    client, _ = _level_client(temp_root, "workbench_level_agent_unlock", blender, FakeEditAgent(request))
+    edit_id = _create_edit(client, agent=True).json()["edit"]["id"]
+    detail = _wait_edit(client, edit_id)
+    requests = detail["unlockRequests"]
+    write_box = requests[0]["writeBox"] if requests else {}
+    _check("agent 任务：申请解锁 → 状态 needs-unlock、unlockRequests 带 name / reason / aabb / writeBox", detail["status"] == "needs-unlock" and len(requests) == 1 and requests[0]["id"] == "straddle" and requests[0]["reason"] and set(requests[0]["aabb"]) == {"min", "max"} and set(write_box) == {"min", "max"}, json.dumps(detail, ensure_ascii=False)[:500])
+    client.app.state.bench.agent.result = ok
+    response = client.post(f"/api/level/edits/{edit_id}/unlock", json={"ids": ["straddle"]})
+    detail = _wait_edit(client, edit_id)
+    _check("agent 任务：同意解锁 → 再次运行 agent、解锁物件变为可改、没有解锁申请、状态 review", response.status_code == 200 and detail["job"]["kind"] == "agent" and detail["identities"].get("straddle") == "editable" and detail["unlockRequests"] == [] and detail["status"] == "review", json.dumps(detail, ensure_ascii=False)[:500])
+    client, _ = _level_client(temp_root, "workbench_level_agent_busy", blender, BlockingEditAgent(ok))
+    agent = client.app.state.bench.agent
+    edit_id = _create_edit(client, agent=True).json()["edit"]["id"]
+    deadline = time.time() + LEVEL_JOB_TIMEOUT
+    detail = _edit_detail(client, edit_id)
+    while detail["status"] != "running" and time.time() < deadline:
+        time.sleep(0.05)
+        detail = _edit_detail(client, edit_id)
+    busy = [client.post(f"/api/level/edits/{edit_id}/{action}").status_code for action in ("run", "review", "accept", "reject", "undo")]
+    busy.append(client.post(f"/api/level/edits/{edit_id}/unlock", json={"ids": ["straddle"]}).status_code)
+    listed = client.get("/api/level").json()["edits"][0]
+    _check("后台任务：运行中的修改 → 详情 running 且不是 interrupted、简况 running 为 true、run / review / accept / reject / undo / unlock 全部 409", detail["status"] == "running" and detail["job"]["running"] and detail["interrupted"] is False and listed["running"] is True and busy == [409] * 6, f"{busy} {json.dumps(detail, ensure_ascii=False)[:300]}")
+    agent.release.set()
+    detail = _wait_edit(client, edit_id)
+    _check("后台任务：放行后 → 状态 review、任务结束", detail["status"] == "review" and detail["job"]["running"] is False, json.dumps(detail, ensure_ascii=False)[:300])
+
+
+# ---- 分块生成：格子状态与批量生成 ----
+class GenerateEditAgent(BoardAgent):
+    """按 region.json 写出合法的生成结果：每个可改物件的网格复制到 out/、按原变换新增（带 source 与 nav），并删除全部可改物件。blocking 时等 release 被设置再动手。"""
+    name = "GenerateEdit"
+
+    def __init__(self, blocking=False):
+        self.release = threading.Event()
+        if not blocking:
+            self.release.set()
+
+    def edit(self, prompt, workdir, images=()):
+        self.release.wait(LEVEL_JOB_TIMEOUT)
+        editable = [obj for obj in _load(os.path.join(workdir, REGION_FILE))["objects"] if obj["identity"] == EDITABLE]
+        adds = []
+        for obj in editable:
+            mesh, matrix = f"out/{obj['id']}.glb", obj["matrix"]
+            _write_bytes(os.path.join(workdir, mesh), open(os.path.join(workdir, obj["mesh"]), "rb").read())
+            transform = {"position": [row[3] for row in matrix[:3]], "scale": [matrix[axis][axis] for axis in range(3)]}  # 用例物件没有旋转
+            adds.append({"name": obj["id"], "source": obj["source"], "mesh": mesh, "transform": transform, "nav": obj["nav"]})
+        result = {"add": adds, "remove": [obj["id"] for obj in editable], "summary": "按粗层原位细化"}
+        _write_bytes(os.path.join(workdir, RESULT_FILE), json.dumps(result, ensure_ascii=False).encode("utf-8"))
+
+
+@contextlib.contextmanager
+def _batch_env():
+    """批量用例：调度间隔缩短；几何检查换成不出条目的空检查（FAKE_BLENDER 下它只会给出 edit.geometry-skipped 告警，自动接受就不会发生）。"""
+    from workbench import level_flow, level_service
+    tick, check = level_service.BATCH_TICK, level_flow.geometry_check
+    level_service.BATCH_TICK = 0.05
+    level_flow.geometry_check = lambda *args, **kwargs: None
+    try:
+        yield
+    finally:
+        level_service.BATCH_TICK, level_flow.geometry_check = tick, check
+
+
+def _cell_views(client): return {tuple(view["cell"]): view for view in client.get("/api/level").json()["cells"]}
+
+
+def _batch(client): return client.get("/api/level/batch").json()["batch"]
+
+
+def _wait_batch(client, predicate, timeout=LEVEL_JOB_TIMEOUT):
+    """轮询批次直到 predicate(batch) 为真或超时，返回最后一次的批次。"""
+    deadline = time.time() + timeout
+    batch = _batch(client)
+    while not predicate(batch) and time.time() < deadline:
+        time.sleep(0.05)
+        batch = _batch(client)
+    return batch
+
+
+def _batch_done(batch): return batch is not None and not batch["running"]
+
+
+def _states(batch): return [item["state"] for item in (batch or {}).get("items", [])]
+
+
+def _level_cells_cases(temp_root):
+    client, bench = _level_client(temp_root, "workbench_level_cells", specs=GEN_SPECS)
+    cells = _cell_views(client)
+    level = load_level(load_scene(bench.scene_path))
+    low, high = level.cell_box(GEN_CELL)
+    first = cells.get(tuple(GEN_CELL), {})
+    _check("格子状态：每个非空格子一项、物件按归属、box 为格子范围、全部 coarse、edited 为 0、没有批次", set(cells) == {tuple(GEN_CELL), tuple(GEN_NEXT), tuple(GEN_FAR)} and first.get("objects") == GEN_REMOVE and first.get("box") == {"min": low, "max": high} and all(view["status"] == "coarse" and view["editId"] is None and view["edited"] == 0 for view in cells.values()) and client.get("/api/level").json()["batch"] is None and _batch(client) is None, json.dumps(list(cells.values()), ensure_ascii=False)[:500])
+    edit = begin(level, MODE_CELL, cell=GEN_CELL, kind=KIND_GENERATE)
+    cells = _cell_views(client)
+    brief = client.get("/api/level").json()["edits"][0]
+    detail = _edit_detail(client, edit["id"])
+    _check("格子状态：取出生成 → 该格 active、editId 为它，其余仍 coarse；简况与详情带 kind / cell", cells[tuple(GEN_CELL)]["status"] == "active" and cells[tuple(GEN_CELL)]["editId"] == edit["id"] and cells[tuple(GEN_NEXT)]["status"] == "coarse" and brief["kind"] == KIND_GENERATE and brief["cell"] == GEN_CELL and detail["kind"] == KIND_GENERATE and detail["cell"] == GEN_CELL, json.dumps([cells[tuple(GEN_CELL)], brief], ensure_ascii=False)[:500])
+    _write_bytes(os.path.join(work_dir(level, edit["id"]), "rock.glb"), ROCK_GLB)
+    accept(level, edit, merge(level, edit, {"remove": GEN_REMOVE, "add": [_gen_add([6, 0, 6], source="f_lower")]}))
+    view = _cell_views(client)[tuple(GEN_CELL)]
+    _check("格子状态：生成被接受 → generated、editId 为它、物件换成新物件", view["status"] == "generated" and view["editId"] == edit["id"] and view["objects"] == [f"o_{edit['id']}_0"], json.dumps(view, ensure_ascii=False))
+    box_edit = begin(level, MODE_BOX, {"min": [15, -3, 5], "max": [21, 3, 11]})
+    accept(level, box_edit, merge(level, box_edit, {"modify": [{"id": "gen_b", "nav": "walkable"}]}))
+    view = _cell_views(client)[tuple(GEN_NEXT)]
+    brief = client.get("/api/level").json()["edits"][0]
+    _check("格子状态：已接受的区域修改改过格内物件 → edited 1、仍 coarse；区域修改的 kind 为 edit、cell 为 null", view["edited"] == 1 and view["status"] == "coarse" and brief["kind"] == "edit" and brief["cell"] is None, json.dumps([view, brief], ensure_ascii=False)[:400])
+    response = client.post(f"/api/level/edits/{edit['id']}/undo")
+    view = _cell_views(client)[tuple(GEN_CELL)]
+    _check("格子状态：撤销生成 → 回到 coarse、editId 为 null、粗层物件恢复", response.status_code == 200 and view["status"] == "coarse" and view["editId"] is None and view["objects"] == GEN_REMOVE, json.dumps(view, ensure_ascii=False))
+
+
+def _batch_request_cases(temp_root):
+    client, _ = _level_client(temp_root, "workbench_batch_requests", specs=GEN_SPECS)
+    response = client.post("/api/level/generate", json={"cells": None, "autoAccept": True, "parallel": 1})
+    _check("批量生成：没有 Blender 与 agent → 409（说明缺 Blender）、没有批次", response.status_code == 409 and "Blender" in response.json()["error"] and _batch(client) is None, response.text)
+    client, _ = _level_client(temp_root, "workbench_batch_requests_tools", FAKE_BLENDER, GenerateEditAgent(), specs=GEN_SPECS)
+    statuses = [client.post("/api/level/generate", json=body).status_code for body in ({"cells": None, "parallel": 4}, {"cells": None, "parallel": 0}, {"cells": [[1, 2]]}, {"cells": None, "autoAccept": "yes"}, {"cells": None, "picks": ["nope"]})]
+    _check("批量生成：parallel 不在 1–3、格子不是三个整数、autoAccept 不是布尔、点选物件不存在 → 400", statuses == [400] * 5 and _batch(client) is None, str(statuses))
+    response = client.post("/api/level/generate", json={"cells": []})
+    _check("批量生成：没有任何单元 → 400（没有要生成的格子）", response.status_code == 400 and "没有要生成的格子" in response.json()["error"], response.text)
+    response = client.post("/api/level/generate/stop")
+    _check("批量生成：没有批次在跑时停止 → 409", response.status_code == 409, response.text)
+    with _batch_env():
+        response = client.post("/api/level/generate", json={"cells": [[0, 0, 0]], "parallel": 1})
+        batch = _wait_batch(client, _batch_done)
+    item = (batch or {}).get("items", [{}])[0]
+    _check("批量生成：空格子 → 条目 skipped 并记下原因、批次结束", response.status_code == 200 and response.json()["batch"]["items"][0]["cell"] == [0, 0, 0] and item.get("state") == "skipped" and "没有可生成的物件" in (item.get("error") or "") and batch["running"] is False, json.dumps(batch, ensure_ascii=False)[:400])
+
+
+def _batch_auto_cases(temp_root):
+    client, _ = _level_client(temp_root, "workbench_batch_auto", FAKE_BLENDER, GenerateEditAgent(), specs=GEN_SPECS)
+    with _batch_env():
+        response = client.post("/api/level/generate", json={"cells": None, "autoAccept": True, "parallel": 2})
+        started = response.json().get("batch") or {}
+        batch = _wait_batch(client, _batch_done)
+    items = (batch or {}).get("items", [])
+    order = [item["cell"] for item in started.get("items", [])]
+    _check("批量生成：cells 为 null → 取全部 coarse 格子，按到出生点的距离排序，初始全部 pending", response.status_code == 200 and order == [GEN_CELL, GEN_NEXT, GEN_FAR] and started.get("running") is True and set(_states(started)) <= {"pending", "running"} and started.get("autoAccept") is True and started.get("parallel") == 2, json.dumps(started, ensure_ascii=False)[:500])
+    edit_ids = [item["editId"] for item in items]
+    _check("批量生成：自动接受 → 三格都 accepted；相邻的 GEN_NEXT 等 GEN_CELL 结束后才开始，不相邻的 GEN_FAR 与 GEN_CELL 并行", _states(batch) == ["accepted"] * 3 and edit_ids == ["e0001", "e0003", "e0002"] and batch["running"] is False and batch["error"] is None, json.dumps(batch, ensure_ascii=False)[:600])
+    cells = _cell_views(client)
+    _check("批量生成：格子状态全部 generated、editId 对应", [cells[tuple(cell)]["status"] for cell in order] == ["generated"] * 3 and [cells[tuple(cell)]["editId"] for cell in order] == edit_ids, json.dumps(list(cells.values()), ensure_ascii=False)[:500])
+
+
+def _batch_review_cases(temp_root):
+    client, _ = _level_client(temp_root, "workbench_batch_review", FAKE_BLENDER, GenerateEditAgent(), specs=GEN_SPECS)
+    with _batch_env():
+        client.post("/api/level/generate", json={"cells": [GEN_NEXT, GEN_CELL], "autoAccept": False, "parallel": 2})
+        batch = _wait_batch(client, lambda batch: _states(batch)[:1] == ["review"])
+        time.sleep(0.3)   # 多跑几轮调度，确认相邻格一直在等
+        batch = _batch(client)
+        items = batch["items"]
+        _check("批量生成：不自动接受 → 第一格停在 review，相邻格 pending 且 blocked、批次仍在进行", [item["cell"] for item in items] == [GEN_CELL, GEN_NEXT] and _states(batch) == ["review", "pending"] and items[1]["blocked"] is True and items[1]["editId"] is None and batch["running"] is True, json.dumps(batch, ensure_ascii=False)[:500])
+        response = client.post(f"/api/level/edits/{items[0]['editId']}/accept")
+        batch = _wait_batch(client, _batch_done)
+    _check("批量生成：接受第一格 → 条目 accepted，相邻格继续并停在 review，批次结束", response.status_code == 200 and _states(batch) == ["accepted", "review"] and batch["items"][1]["blocked"] is False and batch["items"][1]["editId"] == "e0002" and batch["running"] is False, json.dumps(batch, ensure_ascii=False)[:500])
+
+
+def _batch_stop_cases(temp_root):
+    client, _ = _level_client(temp_root, "workbench_batch_stop", FAKE_BLENDER, GenerateEditAgent(blocking=True), specs=GEN_SPECS)
+    agent = client.app.state.bench.agent
+    with _batch_env():
+        client.post("/api/level/generate", json={"cells": [GEN_CELL, GEN_FAR], "autoAccept": True, "parallel": 1})
+        batch = _wait_batch(client, lambda batch: _states(batch)[:1] == ["running"])
+        again = client.post("/api/level/generate", json={"cells": [GEN_NEXT], "parallel": 1})
+        _check("批量生成：已有批次在跑时再发起 → 409", again.status_code == 409 and "已有一批生成在进行" in again.json()["error"], again.text)
+        response = client.post("/api/level/generate/stop")
+        stopping = response.json().get("batch") or {}
+        agent.release.set()
+        batch = _wait_batch(client, _batch_done)
+    _check("批量生成：停止 → stopping、正在跑的那格照常收尾（accepted），剩下的 skipped（已停止）、批次结束", response.status_code == 200 and stopping.get("stopping") is True and _states(batch) == ["accepted", "skipped"] and batch["items"][1]["error"] == "已停止" and batch["running"] is False, json.dumps(batch, ensure_ascii=False)[:500])
+    response = client.post("/api/level/generate/stop")
+    _check("批量生成：批次结束后再停止 → 409", response.status_code == 409, response.text)
+
+
+def _batch_failure_cases(temp_root):
+    client, _ = _level_client(temp_root, "workbench_batch_fail", FAKE_BLENDER, FakeEditAgent(error="boom"), specs=GEN_SPECS)
+    with _batch_env():
+        client.post("/api/level/generate", json={"cells": [GEN_CELL], "autoAccept": True, "parallel": 1})
+        batch = _wait_batch(client, _batch_done)
+    item = (batch or {}).get("items", [{}])[0]
+    _check("批量生成：agent 失败 → 条目 failed、error 取修改的 error", item.get("state") == "failed" and item.get("error") == "boom", json.dumps(batch, ensure_ascii=False)[:400])
+    specs = GEN_SPECS + [("gen_d", [-100, -100, 6], {"source": "f_lower"})]
+    client, _ = _level_client(temp_root, "workbench_batch_streak", FAKE_BLENDER, FakeEditAgent(error="boom"), specs=specs)
+    with _batch_env():
+        client.post("/api/level/generate", json={"cells": None, "autoAccept": True, "parallel": 1})
+        batch = _wait_batch(client, _batch_done)
+    _check("批量生成：连续 3 格失败 → 自动停止、剩下的 skipped、批次带 error", sorted(_states(batch)) == ["failed", "failed", "failed", "skipped"] and "连续" in ((batch or {}).get("error") or ""), json.dumps(batch, ensure_ascii=False)[:500])
+    from workbench import level_service
+    client, _ = _level_client(temp_root, "workbench_batch_warned", FAKE_BLENDER, GenerateEditAgent(), specs=GEN_SPECS)
+    tick, level_service.BATCH_TICK = level_service.BATCH_TICK, 0.05
+    try:
+        client.post("/api/level/generate", json={"cells": [GEN_CELL], "autoAccept": True, "parallel": 1})
+        batch = _wait_batch(client, _batch_done)
+    finally:
+        level_service.BATCH_TICK = tick
+    _check("批量生成：勾了自动接受但有告警（几何检查没有运行）→ 停在 review", _states(batch) == ["review"], json.dumps(batch, ensure_ascii=False)[:400])
+    response = client.post(f"/api/level/edits/{batch['items'][0]['editId']}/accept")
+    _check("批量生成：批次结束后接受停在待确认的那格 → 条目变为 accepted", response.status_code == 200 and _states(response.json().get("level", {}).get("batch")) == ["accepted"], response.text[:600])
+
+
+def _level_generate_cases(temp_root):
+    _level_cells_cases(temp_root)
+    _batch_request_cases(temp_root)
+    _batch_auto_cases(temp_root)
+    _batch_review_cases(temp_root)
+    _batch_stop_cases(temp_root)
+    _batch_failure_cases(temp_root)
+
+
+def _report_points_cases():
+    report = Report("scene", "edit")
+    points = [{"at": [1.0, 2.0, 3.0], "to": [0.0, 0.0, 1.0]}]
+    report.add("W", "edit.leak-new", "漏洞", "e0001", points=points)
+    report.add("W", "edit.object-detached", "悬空", "a")
+    report.add("W", "edit.nav-regressed", "退化", "e0001", points=[])
+    warnings = report.to_dict()["warnings"]
+    _check("报告：add(points=…) 写进条目；没有 points 或为空列表时不写这个键", warnings[0]["points"] == points and "points" not in warnings[1] and "points" not in warnings[2], str(warnings))
+
+
+def _workbench_level_cases(temp_root):
+    _report_points_cases()
+    _level_view_cases(temp_root)
+    _level_preview_cases(temp_root)
+    _level_manual_cases(temp_root)
+    _level_request_cases(temp_root)
+    _level_agent_cases(temp_root, os.environ.get("ARTPIPELINE_BLENDER") or FAKE_BLENDER)
+    _level_generate_cases(temp_root)
+
+
 def _workbench_cases(temp_root):
     client, scene_path = _workbench_client(temp_root, "workbench")
     _workbench_state_cases(client)
@@ -811,6 +2149,7 @@ def _workbench_cases(temp_root):
     _agent_cases(temp_root)
     _note_paintover_cases(temp_root)
     _asset_cases(temp_root)
+    _workbench_level_cases(temp_root)
     blender = os.environ.get("ARTPIPELINE_BLENDER")
     if blender:
         _workbench_render_cases(temp_root, blender)
@@ -822,6 +2161,7 @@ def main():
         _heightfield_cases(temp_root)
         _board_cases(temp_root)
         _navigation_cases()
+        _level_cases(temp_root)
         _workbench_cases(temp_root)
         _geometry_cases(temp_root)
     print(f"\n失败 {len(_failures)} 项" if _failures else "\n全部通过")

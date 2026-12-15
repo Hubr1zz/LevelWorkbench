@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://artpipeline.local/spec/level.schema.json",
+  "title": "落地几何 v0",
+  "description": "level/level.json 的结构校验（区域编辑规范第 3 节）。ID 唯一、来源是否存在、网格文件是否存在、尺寸上限与豁免、场景范围等语义检查由 artpipeline/level.py 完成。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "grid", "objects"],
+  "properties": {
+    "schemaVersion": { "const": 0 },
+    "grid": {
+      "type": "object", "additionalProperties": false, "required": ["origin", "cellSize"],
+      "properties": {
+        "origin": { "$ref": "#/$defs/vec3" },
+        "cellSize": { "type": "array", "items": { "$ref": "#/$defs/positive" }, "minItems": 3, "maxItems": 3 }
+      }
+    },
+    "edit": {
+      "type": "object", "additionalProperties": false,
+      "description": "修改参数（区域编辑规范第 9 节），缺省取默认值。",
+      "properties": {
+        "snap": { "$ref": "#/$defs/positive" },
+        "minBox": { "$ref": "#/$defs/positive" },
+        "maxBox": { "type": "array", "items": { "$ref": "#/$defs/positive" }, "minItems": 3, "maxItems": 3 },
+        "contextMargin": { "$ref": "#/$defs/nonNegative" },
+        "overflow": { "$ref": "#/$defs/nonNegative" },
+        "generateOverflow": { "$ref": "#/$defs/nonNegative" },
+        "leakRays": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "objects": { "type": "array", "items": { "$ref": "#/$defs/object" } }
+  },
+  "$defs": {
+    "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$" },
+    "vec3": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+    "positive": { "type": "number", "exclusiveMinimum": 0 },
+    "nonNegative": { "type": "number", "minimum": 0 },
+    "nav": { "enum": ["auto", "walkable", "blocked", "decor", "vista"] },
+    "transform": {
+      "type": "object", "additionalProperties": false, "required": ["position"],
+      "properties": {
+        "position": { "$ref": "#/$defs/vec3" },
+        "rotationDeg": { "$ref": "#/$defs/vec3" },
+        "scale": { "oneOf": [{ "type": "number" }, { "$ref": "#/$defs/vec3" }] }
+      }
+    },
+    "object": {
+      "type": "object", "additionalProperties": false, "required": ["id", "mesh", "transform", "nav", "aabb"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "name": { "type": "string" },
+        "source": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.#-]*$", "description": "来源的形体 ID 或群落实例 ID（<colonyId>#<序号>）" },
+        "mesh": { "type": "string", "minLength": 1, "description": "网格文件路径，相对于 level.json 所在目录" },
+        "transform": { "$ref": "#/$defs/transform" },
+        "nav": { "$ref": "#/$defs/nav" },
+        "oversized": { "type": "boolean", "description": "为 true 时豁免尺寸上限并整体锁定" },
+        "aabb": {
+          "type": "object", "additionalProperties": false, "required": ["min", "max"],
+          "description": "世界包围盒，由工具在合并时写入",
+          "properties": { "min": { "$ref": "#/$defs/vec3" }, "max": { "$ref": "#/$defs/vec3" } }
+        }
+      }
+    }
+  }
+}

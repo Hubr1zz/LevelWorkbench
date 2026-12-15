@@ -1,12 +1,12 @@
-"""数据层规则（规范 4.1）。只有本模块（懒加载）依赖 jsonschema。"""
+"""数据层规则（规范 4.1）。结构校验见 schema.py（懒加载 jsonschema）。"""
 import math
 import os
 
-from . import gates, mathutil
+from . import gates, level, mathutil
 from .model import SURFACES, Scene, has_form_basis, load_json, parts_aabb
 from .report import Report
+from .schema import check_schema
 
-SPEC_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "spec")
 ID_COLLECTIONS = ("refs", "templates", "forms", "colonies", "water", "cameras", "assumptions", "reviewNotes", "assets")
 COLLECTION_NAMES = {"refs": "参考", "templates": "模板", "forms": "形体", "colonies": "群落", "water": "水体", "cameras": "机位", "assumptions": "假设", "reviewNotes": "批注", "assets": "资产", "zones": "可活动分区"}
 CAPACITY_FACTOR = 0.9
@@ -23,24 +23,16 @@ def validate_scene(path, gate=None):
     except (OSError, ValueError) as error:
         report.add("E", "schema.invalid", f"无法读取场景 JSON：{error}")
         return report
-    if not _check_schema(data, "scene.schema.json", report, "schema.invalid", "场景"):
+    if not check_schema(data, "scene.schema.json", report, "schema.invalid", "场景"):
         return report
     scene = Scene(path, data)
     style = _load_style(scene, report)
     _Rules(scene, report).run()
+    if os.path.isfile(level.level_path(scene)):
+        level.check(scene, report)
     if gate:
         gates.check(scene, style, gate, report)
     return report
-
-
-def _check_schema(data, schema_name, report, code, label, target=None):
-    from jsonschema import Draft202012Validator
-    validator = Draft202012Validator(load_json(os.path.join(SPEC_DIR, schema_name)))
-    errors = sorted(validator.iter_errors(data), key=lambda error: list(map(str, error.absolute_path)))
-    for error in errors:
-        location = "/".join(str(item) for item in error.absolute_path) or "(根)"
-        report.add("E", code, f"{label}不符合 {schema_name}：{location}：{error.message}", target)
-    return not errors
 
 
 def _load_style(scene, report):
@@ -54,7 +46,7 @@ def _load_style(scene, report):
     except (OSError, ValueError) as error:
         report.add("E", "style.missing", f"风格文件无法解析：{error}")
         return None
-    if not _check_schema(style, "style.schema.json", report, "style.missing", "风格文件"):
+    if not check_schema(style,"style.schema.json", report, "style.missing", "风格文件"):
         return None
     return style
 
@@ -487,7 +479,7 @@ class _Rules:
         except (OSError, ValueError) as error:
             self._error("board.invalid", f"看板 JSON 无法读取：{error}", name)
             return
-        if not _check_schema(board, "board.schema.json", self.report, "board.invalid", "看板", name):
+        if not check_schema(board,"board.schema.json", self.report, "board.invalid", "看板", name):
             return
         where = f"看板 {name} "
         if board["id"] != name:

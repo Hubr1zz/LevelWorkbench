@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <title>ArtPipeline 工作台</title>
 <link rel="stylesheet" href="app.css">
+<script type="importmap">{"imports": {"three": "./vendor/three/three.module.js", "three/addons/": "./vendor/three/addons/"}}</script>
 </head>
 <body>
 
@@ -33,14 +34,22 @@
     <!-- 机位 / 俯视 -->
     <section id="viewer" class="view-section">
       <div class="viewbar">
-        <div class="seg" id="viewSeg"><button class="on" data-view="cam">机位</button><button data-view="map">俯视分区</button></div>
+        <div class="seg" id="viewSeg"><button class="on" data-view="cam">机位</button><button data-view="map" id="mapViewBtn">俯视分区</button><button data-view="level" id="levelViewBtn">关卡</button></div>
+        <div class="level-tools hidden" id="levelTools">
+          <div class="seg" id="levelToolSeg"><button class="on" data-level-tool="browse">浏览</button><button data-level-tool="box">框选</button><button data-level-tool="pick">点选</button><button data-level-tool="cell">格子</button></div>
+          <div class="seg" id="levelNavSeg"><button class="on" data-level-nav="orbit">轨道</button><button data-level-nav="walk">第一人称</button></div>
+          <label class="level-field meta">剖切 <select id="levelClipAxis"><option value="">关</option><option value="x">X</option><option value="y">Y</option><option value="z">Z</option></select></label>
+          <input type="range" id="levelClipValue" class="hidden" step="0.1" aria-label="剖切位置">
+          <button class="ghost hidden" id="levelClipFlip" title="翻转保留的一侧">⇄</button>
+          <label class="level-field meta">分层 <select id="levelLayer"><option value="-1">全部</option></select></label>
+        </div>
         <div class="seg" id="layerSeg"><button data-layer="clay">灰模</button><button class="on" data-layer="zones">分区</button><button data-layer="paintover" id="paintoverLayer">Paintover</button></div>
         <label class="meta" id="compareLabel" style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="compare"> 对比灰模</label>
         <div class="spacer"></div>
         <span class="meta" id="camMeta"></span>
       </div>
       <div class="stale-line hidden" id="staleLine"><span>图早于场景的最新修改</span><button data-render>重新出图</button><span class="err" id="staleErr"></span></div>
-      <div class="frame-wrap"><div class="frame" id="frame">
+      <div class="frame-wrap" id="frameWrap"><div class="frame" id="frame">
         <img id="imgA" alt="">
         <img id="imgB" class="wipe-b hidden" alt="">
         <div class="wipe-line hidden" id="wipe" data-wipe="wipe" style="left:50%"></div>
@@ -57,6 +66,14 @@
         <span><i style="background:var(--zone-decor)"></i>装饰</span>
         <span><i style="background:var(--zone-spawn)"></i>出生点</span>
       </div></div>
+      <!-- 关卡视口：画布由 level-view.js 创建，进入关卡视图时才加载 -->
+      <div class="level-wrap hidden" id="levelWrap">
+        <div class="level-canvas" id="levelCanvas"></div>
+        <div class="level-compare hidden" id="levelCompare"><div class="seg" id="levelSideSeg"><button data-level-side="before">修改前</button><button class="on" data-level-side="after">修改后</button></div><label class="meta"><input type="checkbox" id="levelTint" checked> 高亮改动</label></div>
+        <div class="level-hint meta hidden" id="levelHint"></div>
+        <div class="frame-empty hidden" id="levelEmpty"><div class="level-empty-body" id="levelEmptyBody"></div><span class="err"></span></div>
+      </div>
+      <div class="legend hidden" id="levelLegend"></div>
       <div class="filmstrip" id="filmstrip"></div>
     </section>
 
@@ -110,6 +127,17 @@
     </div>
     <div class="side-body">
       <div class="nav-panel" id="navSection"><div id="navPanel"></div><span class="err"></span></div>
+      <!-- 区域修改：描述框写死在这里，不随重绘重建 -->
+      <div class="level-panel hidden" id="levelPanel">
+        <div id="levelBody"></div>
+        <div class="hidden" id="levelAsk" data-err-scope>
+          <div class="section-title gap-top" id="levelAskTitle">要怎么改</div>
+          <textarea id="levelPrompt" rows="3" placeholder="用一句话描述对这片区域的修改，例如：把这段楼梯换成坡道"></textarea>
+          <div id="levelAskActions"></div>
+          <span class="err"></span>
+        </div>
+        <div id="levelHistory"></div>
+      </div>
       <div class="hidden" id="boardContext">
         <div class="brief-block" id="briefRow">
           <div class="section-title">画面描述</div>

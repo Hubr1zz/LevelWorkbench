@@ -85,7 +85,7 @@ def primitive_bmesh(proxy):
     return bm
 
 
-def _mesh_bmesh(path):
+def mesh_bmesh(path):
     """导入 .glb/.gltf/.obj，合并为一个 bmesh（导入器的世界变换已烘焙）。失败抛异常。"""
     extension = os.path.splitext(path)[1].lower()
     if not os.path.isfile(path):
@@ -158,7 +158,7 @@ def matrix_of(transform):
     return Matrix([list(linear[row]) + [translation[row]] for row in range(3)] + [[0.0, 0.0, 0.0, 1.0]])
 
 
-def _combined_bvh(owners):
+def combined_bvh(owners):
     """把若干 owner 拼成一棵 BVH，返回 (bvh, 每个面所属 owner 的 ID 列表)；没有面时 bvh 为 None。"""
     verts, polys, poly_owner = [], [], []
     for owner in owners:
@@ -221,20 +221,20 @@ class SceneBuild:
         for colony in self.data["colonies"]:
             for instance in self.scene.instances(colony):
                 self._build_owner(instance["id"], colony["id"], colony.get("nav", "auto"), self.scene.instance_parts(colony, instance))
-        self._build_terrain()
+        self.build_terrain()
         owners = self.all_owners()
         for owner in owners:
             owner.finalize()
-        self.global_bvh, self.global_poly_owner = _combined_bvh(owners)
+        self.global_bvh, self.global_poly_owner = combined_bvh(owners)
         colliders = [owner for owner in owners if owner.nav in NAV_COLLIDERS]
         offset = 0
         for owner in colliders:
             owner.nav_offset = offset
             offset += len(owner.polys)
-        self.nav_bvh, self.nav_poly_owner = _combined_bvh(colliders)
+        self.nav_bvh, self.nav_poly_owner = combined_bvh(colliders)
         return self
 
-    def _build_terrain(self):
+    def build_terrain(self):
         base = self.data["terrain"]["base"]
         if self.scene.heightfield is not None:
             verts, polys = _heightfield_grid(self.scene.heightfield)
@@ -250,7 +250,7 @@ class SceneBuild:
         owner = self.owners.setdefault(owner_id, Owner(owner_id, group, nav))
         for part in parts:
             try:
-                bm = primitive_bmesh(part.proxy) if part.proxy["kind"] == "primitive" else _mesh_bmesh(self.scene.resolve(part.proxy["path"]))
+                bm = primitive_bmesh(part.proxy) if part.proxy["kind"] == "primitive" else mesh_bmesh(self.scene.resolve(part.proxy["path"]))
             except Exception as error:  # 导入器抛出的异常类型不固定
                 self.failed.add(owner_id)
                 self.load_errors.append((owner_id, f"部件 {part.part_id} 网格导入失败：{error}"))

@@ -40,6 +40,64 @@ blender -b --factory-startup --python tools\render_stage1.py -- examples\cup_col
 
 有错误时退出码为 1。测试：`.venv\Scripts\python tests\run_tests.py`。
 
+## 落地几何
+
+`build` 阶段的产出放在场景目录的 `level/`：物件清单 `level.json` 加网格文件，按区域修改，规则见 [spec/REGION_EDIT_SPEC.md](spec/REGION_EDIT_SPEC.md)。初始的 `level/` 由代理体固化而来（超过一格的非豁免形体沿格面切块，群落实例共用模板网格）：
+
+```powershell
+.venv\Scripts\python tools\level_bootstrap.py examples\cup_colony\scene.json [--cell-size 32 32 16] [--blender D:\Blender\blender.exe] [--force]
+```
+
+`level/` 已存在时拒绝运行；`--force` 会删除整个 `level/`，包括修改记录。`level/` 存在时 `tools\validate.py` 自动校验它。
+
+## 区域修改
+
+拖一个 box、用一句话描述修改，agent（Codex）在 Blender 中只改 box 内的物件，系统合并校验后由你接受或丢弃。
+
+在工作台里做（`python -m workbench <scene.json> [--model NAME]`）：中栏切到「关卡」，用「框选」在视口里点一处表面放置选区（拖方块调大小、拖箭头移动），或用「点选」选一个物件；在右栏写下要怎么改，点「开始修改」。完成后视口可以切换修改前 / 修改后，告警位置会标在场景里，右栏接受或丢弃；已接受的修改可以撤销。视口还支持第一人称漫游、剖切和按高度分层。模型取 `--model` 或环境变量 `ARTPIPELINE_CODEX_MODEL`。
+
+同样的流程也可以用命令行：
+
+```powershell
+.venv\Scripts\python tools\region_edit.py start examples\cup_colony\scene.json --box 100 100 0 120 120 16 --prompt "在空地上加一段台阶" [--no-agent]
+```
+
+```powershell
+.venv\Scripts\python tools\region_edit.py review examples\cup_colony\scene.json e0001
+```
+
+```powershell
+.venv\Scripts\python tools\region_edit.py accept examples\cup_colony\scene.json e0001
+```
+
+```powershell
+.venv\Scripts\python tools\region_edit.py reject examples\cup_colony\scene.json e0001
+```
+
+```powershell
+.venv\Scripts\python tools\region_edit.py undo examples\cup_colony\scene.json e0001
+```
+
+```powershell
+.venv\Scripts\python tools\region_edit.py unlock examples\cup_colony\scene.json e0001 <物件 ID>
+```
+
+前后对比图在 `level/edits/<id>/renders/`。`--pick ID` / `--cell I J K` 代替 `--box` 可点选单个物件或整格重做；`--no-agent` 只导出区域包（`level/edits/<id>/work/`）并生成 `region.blend` 供手工修改：在 Blender 里打开它，改完在文本编辑器里运行内嵌的 `export_region` 脚本，再运行 `review`；`list` 列出全部修改。agent 用的模型取 `--model`，否则取环境变量 `ARTPIPELINE_CODEX_MODEL`，都没有时用 Codex 自己的默认配置。
+
+`review`（以及只读的 `check`）在合并没有错误时，会在 Blender 中对比修改前后的整个关卡，给出物件悬空、可达性退化、新增漏洞、walkable 物件站不上或走不到等告警；告警只供参考，不阻止接受。找不到 Blender 时跳过这项检查，并在报告里提示 `edit.geometry-skipped`。
+
+## 分块生成
+
+固化出来的 `level/` 是粗层灰模。分块生成逐格让 agent 把粗层替换成正式模型，每格是一次可以审阅、接受、丢弃、撤销的修改。
+
+在工作台的「关卡」视图里用「格子」工具：视口画出全部格子（灰色未生成、绿色已生成、蓝色进行中），点物件选中它所在的格子，可以多选；右栏点「生成所选」或「生成全部未生成的格子」。默认每格停在待确认，相邻的格子要等它确认后才开始；勾选"没有告警时自动接受"可以让没有告警的格子直接接受。超大物件不属于格子，用「点选」选中后单独生成。每格大约是一次 4–8 分钟、8–9 万 token 的 agent 运行。
+
+命令行生成一格（之后同样用 `review` / `accept` / `reject` / `undo`）：
+
+```powershell
+.venv\Scripts\python tools\region_edit.py start examples\cup_colony\scene.json --generate --cell 12 10 3
+```
+
 ## 指定 Blender
 
 `check_all.py` 和测试优先使用环境变量 `ARTPIPELINE_BLENDER`，没有设置时找 PATH 上的 `blender`；都不可用时跳过几何层。

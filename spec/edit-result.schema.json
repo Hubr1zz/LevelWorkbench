@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://artpipeline.local/spec/edit-result.schema.json",
+  "title": "修改结果 v0",
+  "description": "edits/<editId>/work/result.json 的结构校验（区域编辑规范 4.2）。可改身份、网格路径、包围盒范围等语义检查由 artpipeline/level_edit.py 在合并时完成。",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "add": { "type": "array", "items": { "$ref": "#/$defs/add" } },
+    "modify": { "type": "array", "items": { "$ref": "#/$defs/modify" } },
+    "remove": { "type": "array", "items": { "$ref": "#/$defs/id" } },
+    "unlockRequests": { "type": "array", "items": { "$ref": "#/$defs/unlockRequest" } },
+    "summary": { "type": "string", "description": "一句中文说明做了什么" }
+  },
+  "$defs": {
+    "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$" },
+    "vec3": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+    "nav": { "enum": ["auto", "walkable", "blocked", "decor", "vista"] },
+    "mesh": { "type": "string", "minLength": 1, "description": "网格文件路径，相对于 work/ 目录" },
+    "transform": {
+      "type": "object", "additionalProperties": false, "required": ["position"],
+      "properties": {
+        "position": { "$ref": "#/$defs/vec3" },
+        "rotationDeg": { "$ref": "#/$defs/vec3" },
+        "scale": { "oneOf": [{ "type": "number" }, { "$ref": "#/$defs/vec3" }] }
+      }
+    },
+    "add": {
+      "type": "object", "additionalProperties": false, "required": ["mesh", "transform", "nav"],
+      "properties": {
+        "name": { "type": "string" },
+        "source": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.#-]*$" },
+        "mesh": { "$ref": "#/$defs/mesh" },
+        "transform": { "$ref": "#/$defs/transform" },
+        "nav": { "$ref": "#/$defs/nav" }
+      }
+    },
+    "modify": {
+      "type": "object", "additionalProperties": false, "required": ["id"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "mesh": { "$ref": "#/$defs/mesh" },
+        "transform": { "$ref": "#/$defs/transform" },
+        "nav": { "$ref": "#/$defs/nav" }
+      }
+    },
+    "unlockRequest": {
+      "type": "object", "additionalProperties": false, "required": ["id", "reason"],
+      "properties": { "id": { "$ref": "#/$defs/id" }, "reason": { "type": "string" } }
+    }
+  }
+}

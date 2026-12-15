@@ -4,8 +4,30 @@
     {
       "name": "workbench",
       "runtimeExecutable": ".venv/Scripts/python.exe",
-      "runtimeArgs": ["-m", "workbench", "examples/cup_colony/scene.json", "--port", "8765", "--blender", "D:/Blender/blender.exe"],
+      "runtimeArgs": [
+        "-m",
+        "workbench",
+        "examples/cup_colony/scene.json",
+        "--port",
+        "8765",
+        "--blender",
+        "D:/Blender/blender.exe"
+      ],
       "port": 8765
+    },
+    {
+      "name": "workbench-trial",
+      "runtimeExecutable": ".venv/Scripts/python.exe",
+      "runtimeArgs": [
+        "-m",
+        "workbench",
+        "trials/cup_colony/scene.json",
+        "--port",
+        "8766",
+        "--blender",
+        "D:/Blender/blender.exe"
+      ],
+      "port": 8766
     }
   ]
 }

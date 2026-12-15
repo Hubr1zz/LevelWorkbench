@@ -93,6 +93,10 @@ class NavResult:
         """某个形体或群落（全部实例）的 (可站立数, 被搜索到数)。"""
         return self._tally(index for index, owner in enumerate(self.owners) if self.owner_info[owner][0] == group_id)
 
+    def owner_tally(self, owner_id):
+        """单个 owner 的 (可站立数, 被搜索到数)。"""
+        return self._tally(index for index, owner in enumerate(self.owners) if owner == owner_id)
+
     def zone_tally(self, polygon):
         """格心落在多边形内的候选的 (可站立数, 被搜索到数)。"""
         return self._tally(index for index, cell in enumerate(self.cells) if point_in_polygon(*self.grid.center(*cell), polygon))
