@@ -456,6 +456,10 @@ class _Rules:
     def _check_navigation(self):
         if self.navigation is None and self.data["meta"]["purpose"] == "playable":
             self._error("nav.missing", "purpose 为 playable，但没有 navigation")
+        for zone in (self.navigation or {}).get("zones", []):
+            z_range = zone.get("zRange")
+            if z_range and z_range[0] >= z_range[1]:
+                self._error("nav.zone-range", f"分区 zRange 的下限 {z_range[0]} 不小于上限 {z_range[1]}", zone["id"])
 
     def _board_names(self):
         """boards/ 下含 board.json 的目录名（按名称排序）。"""

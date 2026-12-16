@@ -16,6 +16,7 @@ DEFAULT_CELL_SIZE = 1.0
 TERRAIN = "terrain"
 
 WALKABLE, UNREACHABLE, WATER, BLOCKED = "walkable", "unreachable", "water", "blocked"
+SLICE_HEIGHT = 16.0   # 分层俯视分区图的默认层高：与落地几何的默认格高一致
 CATEGORIES = (WALKABLE, UNREACHABLE, WATER, BLOCKED)
 PRIORITY = {category: rank for rank, category in enumerate(CATEGORIES)}
 NEIGHBOURS = ((-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1))
@@ -97,9 +98,14 @@ class NavResult:
         """单个 owner 的 (可站立数, 被搜索到数)。"""
         return self._tally(index for index, owner in enumerate(self.owners) if owner == owner_id)
 
-    def zone_tally(self, polygon):
-        """格心落在多边形内的候选的 (可站立数, 被搜索到数)。"""
-        return self._tally(index for index, cell in enumerate(self.cells) if point_in_polygon(*self.grid.center(*cell), polygon))
+    def zone_tally(self, polygon, z_range=None):
+        """格心落在多边形内、高度在 z_range 内（不给表示全高）的候选的 (可站立数, 被搜索到数)。"""
+        return self._tally(index for index, cell in enumerate(self.cells) if in_range(self.zs[index], z_range) and point_in_polygon(*self.grid.center(*cell), polygon))
+
+    def slices(self, origin_z, height):
+        """按层高分层：含可站立候选（可行走或到不了）的层 [(层序号, zMin, zMax)]，自下而上。"""
+        layers = sorted({math.floor((z - origin_z) / height) for z, category in zip(self.zs, self.categories) if category in (WALKABLE, UNREACHABLE)})
+        return [(layer, origin_z + layer * height, origin_z + (layer + 1) * height) for layer in layers]
 
     def poly_categories(self):
         """poly_key → 命中它的候选中优先级最高的类别（可行走 > 到不了 > 水体 > 阻挡）。"""
@@ -119,6 +125,9 @@ class NavResult:
         return result
 
 
+def in_range(z, z_range): return z_range is None or z_range[0] <= z <= z_range[1]
+
+
 def analyze(scene, caster, owner_info, mode):
     """mode 为 `reach`（需要 spawn）或 `stand`。返回 NavResult。"""
     navigation = scene.data.get("navigation", {})
@@ -130,7 +139,7 @@ def analyze(scene, caster, owner_info, mode):
     for water in scene.data.get("water", []):
         if water["kind"] == "pool":
             pool_levels[water["host"]] = min(water["level"], pool_levels.get(water["host"], math.inf))
-    blocked_zones = [zone["region"] for zone in navigation.get("zones", []) if zone["kind"] == "blocked"]
+    blocked_zones = [(zone["region"], zone.get("zRange")) for zone in navigation.get("zones", []) if zone["kind"] == "blocked"]
     result = NavResult(grid, mode, owner_info)
     cells, zs, owners, polys, categories = result.cells, result.zs, result.owners, result.polys, result.categories
     standable = {}
@@ -141,13 +150,13 @@ def analyze(scene, caster, owner_info, mode):
             hits = hits_down(x, y)
             if not hits:
                 continue
-            in_blocked_zone = any(point_in_polygon(x, y, region) for region in blocked_zones)
+            blocked_ranges = [z_range for region, z_range in blocked_zones if point_in_polygon(x, y, region)]
             for z, normal_z, owner, poly in hits:
                 group, nav = owner_info[owner]
                 level = pool_levels.get(group)
                 if level is not None and normal_z > 0 and z >= level - tolerance:
                     category = WATER
-                elif normal_z < min_normal_z or nav == "blocked" or in_blocked_zone or blocked_above(x, y, z, character.height):
+                elif normal_z < min_normal_z or nav == "blocked" or any(in_range(z, z_range) for z_range in blocked_ranges) or blocked_above(x, y, z, character.height):
                     category = BLOCKED
                 else:
                     category = WALKABLE
@@ -218,4 +227,4 @@ def walkable_tallies(scene, result):
     """nav 为 walkable 的形体、群落与 walkable 分区：[(ID, (可站立数, 被搜索到数))]。"""
     groups = [item["id"] for key in ("forms", "colonies") for item in scene.data.get(key, []) if item.get("nav") == "walkable"]
     zones = [zone for zone in scene.data.get("navigation", {}).get("zones", []) if zone["kind"] == "walkable"]
-    return [(group, result.group_tally(group)) for group in groups] + [(zone["id"], result.zone_tally(zone["region"])) for zone in zones]
+    return [(group, result.group_tally(group)) for group in groups] + [(zone["id"], result.zone_tally(zone["region"], zone.get("zRange"))) for zone in zones]

@@ -31,24 +31,18 @@
 
   <!-- 中栏 -->
   <main class="center">
-    <!-- 机位 / 俯视 -->
+    <!-- 3D / 机位图 / 俯视分区 -->
     <section id="viewer" class="view-section">
-      <div class="viewbar">
-        <div class="seg" id="viewSeg"><button class="on" data-view="cam">机位</button><button data-view="map" id="mapViewBtn">俯视分区</button><button data-view="level" id="levelViewBtn">关卡</button></div>
-        <div class="level-tools hidden" id="levelTools">
-          <div class="seg" id="levelToolSeg"><button class="on" data-level-tool="browse">浏览</button><button data-level-tool="box">框选</button><button data-level-tool="pick">点选</button><button data-level-tool="cell">格子</button></div>
-          <div class="seg" id="levelNavSeg"><button class="on" data-level-nav="orbit">轨道</button><button data-level-nav="walk">第一人称</button></div>
-          <label class="level-field meta">剖切 <select id="levelClipAxis"><option value="">关</option><option value="x">X</option><option value="y">Y</option><option value="z">Z</option></select></label>
-          <input type="range" id="levelClipValue" class="hidden" step="0.1" aria-label="剖切位置">
-          <button class="ghost hidden" id="levelClipFlip" title="翻转保留的一侧">⇄</button>
-          <label class="level-field meta">分层 <select id="levelLayer"><option value="-1">全部</option></select></label>
-        </div>
+      <div class="viewbar" id="viewbar">
+        <div class="tabs" id="viewSeg"><button data-view="space" id="spaceViewBtn">3D</button><button data-view="cam">机位图</button><button data-view="map" id="mapViewBtn">俯视分区</button></div>
         <div class="seg" id="layerSeg"><button data-layer="clay">灰模</button><button class="on" data-layer="zones">分区</button><button data-layer="paintover" id="paintoverLayer">Paintover</button></div>
-        <label class="meta" id="compareLabel" style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="compare"> 对比灰模</label>
+        <label class="level-field meta hidden" id="sliceLabel">高度 <select id="sliceSelect"><option value="-1">全高</option></select></label>
+        <label class="level-field meta" id="compareLabel"><input type="checkbox" id="compare"> 对比灰模</label>
         <div class="spacer"></div>
-        <span class="meta" id="camMeta"></span>
+        <span class="meta ellipsis" id="camMeta"></span>
+        <div class="plate stale-line hidden" id="staleLine"><span class="mono muted">图</span><span class="mono" id="renderMode"></span><span class="mono" id="renderFresh"></span><button data-render>重新出图</button><span class="err" id="staleErr"></span></div>
       </div>
-      <div class="stale-line hidden" id="staleLine"><span>图早于场景的最新修改</span><button data-render>重新出图</button><span class="err" id="staleErr"></span></div>
+      <div class="stage-area" id="stageArea">
       <div class="frame-wrap" id="frameWrap"><div class="frame" id="frame">
         <img id="imgA" alt="">
         <img id="imgB" class="wipe-b hidden" alt="">
@@ -66,14 +60,46 @@
         <span><i style="background:var(--zone-decor)"></i>装饰</span>
         <span><i style="background:var(--zone-spawn)"></i>出生点</span>
       </div></div>
-      <!-- 关卡视口：画布由 level-view.js 创建，进入关卡视图时才加载 -->
+      <!-- 阶段一代理体视口：画布由 level-view.js 创建，进入 3D 视图时才加载 -->
+      <div class="level-wrap hidden" id="proxyWrap">
+        <div class="level-canvas" id="proxyCanvas"></div>
+        <div class="ov ov-tl ov-plate hidden" id="proxyStats"></div>
+        <div class="ov ov-tr" id="proxyDisplay">
+          <div class="seg source-seg hidden"><button data-view="proxy">代理体</button><button data-view="level">落地几何</button></div>
+          <div class="seg" id="proxyShadeSeg"><button class="on" data-proxy-shade="zones">分区</button><button data-proxy-shade="clay">灰模</button></div>
+          <label class="level-field meta">剖切 <select id="proxyClipAxis"><option value="">关</option><option value="x">X</option><option value="y">Y</option><option value="z">Z</option></select></label>
+          <input type="range" id="proxyClipValue" class="hidden" step="0.1" aria-label="剖切位置">
+          <button class="ghost hidden" id="proxyClipFlip" title="翻转保留的一侧">⇄</button>
+        </div>
+        <div class="ov-bl" id="proxyNavBox">
+          <div class="seg seg-col" id="proxyNavSeg"><button class="on" data-proxy-nav="orbit">轨道</button><button data-proxy-nav="walk">第一人称</button><button data-proxy-home title="恢复默认视角，框住全部近景与中景形体">全景</button></div>
+          <div class="level-hint meta" id="proxyHint"></div>
+        </div>
+        <div class="frame-empty hidden" id="proxyEmpty"><div class="level-empty-body" id="proxyEmptyBody"></div><span class="err"></span></div>
+      </div>
+      <!-- 落地几何视口：画布由 level-view.js 创建，进入时才加载 -->
       <div class="level-wrap hidden" id="levelWrap">
         <div class="level-canvas" id="levelCanvas"></div>
-        <div class="level-compare hidden" id="levelCompare"><div class="seg" id="levelSideSeg"><button data-level-side="before">修改前</button><button class="on" data-level-side="after">修改后</button></div><label class="meta"><input type="checkbox" id="levelTint" checked> 高亮改动</label></div>
-        <div class="level-hint meta hidden" id="levelHint"></div>
+        <div class="ov ov-tl ov-col" id="levelToolsLeft">
+          <div class="seg" id="levelToolSeg"><button class="on" data-level-tool="browse">浏览</button><button data-level-tool="select">选取</button><button data-level-tool="cell">格子</button></div>
+          <div class="level-banner hidden" id="levelBanner"></div>
+          <div class="level-compare hidden" id="levelCompare"><div class="seg" id="levelSideSeg"><button data-level-side="before">修改前</button><button class="on" data-level-side="after">修改后</button></div><label class="meta"><input type="checkbox" id="levelTint" checked> 高亮改动</label></div>
+        </div>
+        <div class="ov ov-tr hidden" id="levelTools">
+          <div class="seg source-seg hidden"><button data-view="proxy">代理体</button><button data-view="level">落地几何</button></div>
+          <label class="level-field meta">剖切 <select id="levelClipAxis"><option value="">关</option><option value="x">X</option><option value="y">Y</option><option value="z">Z</option></select></label>
+          <input type="range" id="levelClipValue" class="hidden" step="0.1" aria-label="剖切位置">
+          <button class="ghost hidden" id="levelClipFlip" title="翻转保留的一侧">⇄</button>
+          <label class="level-field meta">分层 <select id="levelLayer"><option value="-1">全部</option></select></label>
+        </div>
+        <div class="ov-bl" id="levelNavBox">
+          <div class="seg seg-col" id="levelNavSeg"><button class="on" data-level-nav="orbit">轨道</button><button data-level-nav="walk">第一人称</button><button data-level-home title="恢复默认视角">全景</button></div>
+          <div class="level-hint meta hidden" id="levelHint"></div>
+        </div>
+        <div class="ov ov-br legend hidden" id="levelLegend"></div>
         <div class="frame-empty hidden" id="levelEmpty"><div class="level-empty-body" id="levelEmptyBody"></div><span class="err"></span></div>
       </div>
-      <div class="legend hidden" id="levelLegend"></div>
+      </div>
       <div class="filmstrip" id="filmstrip"></div>
     </section>
 
@@ -122,10 +148,11 @@
   <!-- 右栏：可活动区域 / 看板上下文 -->
   <aside class="side right">
     <div class="side-head">
-      <div class="side-head-title"><h2 class="section-title" id="rightTitle">可活动区域</h2></div>
+      <div class="side-head-title"><h2 class="section-title" id="rightTitle">可活动区域</h2><div class="plate-line hidden" id="rightPlate"></div></div>
       <button class="ghost side-toggle" data-toggle="right" title="折叠 / 展开"><span class="side-collapse">»</span><span class="side-expand">«</span></button>
     </div>
     <div class="side-body">
+      <div class="hidden" id="proxyInspector"><div id="proxyInfo" data-err-scope></div><div class="group-label">可活动区域</div></div>
       <div class="nav-panel" id="navSection"><div id="navPanel"></div><span class="err"></span></div>
       <!-- 区域修改：描述框写死在这里，不随重绘重建 -->
       <div class="level-panel hidden" id="levelPanel">

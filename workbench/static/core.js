@@ -5,9 +5,11 @@ export const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => 
 export const POLL_MS = 1500;
 export const MAX_TARGETS = 6;
 
-export const ui = { cam: 0, view: "cam", layer: "zones", compare: false, wipe: 50, boardId: null, boardTab: "chat", focus: null, rejecting: null, focusWipe: 50, chatOpen: false, gridScroll: 0, mode: null, navDraft: null, confirming: null, foldOpen: false, notesFoldOpen: false, noting: false, noteDraft: null, assetEditing: null, assetDraft: null, assetsFoldOpen: false, justRendered: false, leftCollapsed: false, rightCollapsed: false, decided: new Map() };
+export const ui = { cam: 0, view: "space", slice: -1, layer: "zones", compare: false, wipe: 50, boardId: null, boardTab: "chat", focus: null, rejecting: null, focusWipe: 50, chatOpen: false, gridScroll: 0, mode: null, navDraft: null, confirming: null, foldOpen: false, notesFoldOpen: false, noting: false, noteDraft: null, assetEditing: null, assetDraft: null, assetsFoldOpen: false, justRendered: false, leftCollapsed: false, rightCollapsed: false, decided: new Map() };
 export const busy = { validate: false, render: false, nav: false };
 export const htmlCache = new WeakMap();
+// 各 3D 视图登记“飞到机位”的函数，viewer.js 通过这里调用，避免模块循环依赖。
+export const viewHooks = {};
 
 export async function api(method, url, body) {
   const options = { method, headers: {} };
@@ -114,6 +116,8 @@ export function showView(name) {
   $("confirmSlot").classList.add("hidden");
   htmlCache.delete($("confirmSlot"));
   $("rightTitle").textContent = VIEWS[name].title;
+  // 代理体视图也占用右栏（铭牌、形体信息），打开 / 关闭看板时要跟着显隐。
+  redraw("proxy");
 }
 
 export function createPoller(tick) {

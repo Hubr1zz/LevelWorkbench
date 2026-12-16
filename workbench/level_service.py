@@ -1,7 +1,7 @@
-"""工作台的关卡视口服务：落地几何的查询、选区预演，区域修改的发起、后台运行与审阅，分块生成的批量调度。
+"""工作台的关卡视口服务：落地几何的查询、快速选取预演，区域修改的发起、后台运行与审阅，分块生成的批量调度。
 
 LevelService 持有 Workbench 实例，共用它的锁与路径。每次请求都重新读盘，不缓存 Level 对象；公开方法全部在 bench._lock 内执行，后台线程里只有短段落持锁。
-批量生成只存在内存里（进程重启即丢）：调度线程每轮在锁内更新条目状态并决定启动哪些格子，agent 沿用单个修改的后台任务。
+批量生成只存在内存里（进程重启即丢）：调度线程每轮在锁内更新条目状态并决定启动哪些格子或结构，agent 沿用单个修改的后台任务。
 """
 import contextlib
 import copy
@@ -14,7 +14,7 @@ import threading
 import time
 
 from artpipeline import level_edit
-from artpipeline.level import CONTEXT, EDIT_DIR, EDITABLE, LEVEL_DIR, LEVEL_FILE, LOCKED, MODE_BOX, MODE_CELL, MODE_PICK, allowed_box, box_of, load_level
+from artpipeline.level import CONTEXT, EDIT_DIR, EDITABLE, LEVEL_DIR, LEVEL_FILE, MODE_CELL, MODE_SELECT, STRUCTURE, allowed_box, box_of, layer_of, load_level, mode_of, selected_of
 from artpipeline.level_edit import KIND_GENERATE, EditError, kind_of, work_dir
 from artpipeline.mathutil import aabb_center
 from artpipeline.model import load_scene
@@ -144,11 +144,11 @@ class LevelService:
         return self._bench._url_if_exists(os.path.relpath(source, self._bench.dir).replace(os.sep, "/"))
 
     def _obj_view(self, obj, sources=None):
-        return {"id": obj["id"], "name": obj.get("name") or obj["id"], "nav": obj["nav"], "oversized": bool(obj.get("oversized")), "aabb": _aabb_view(obj), "matrix": matrix_of(obj["transform"]), "mesh": self._mesh_url(obj["mesh"], sources)}
+        return {"id": obj["id"], "name": obj.get("name") or obj["id"], "nav": obj["nav"], "layer": layer_of(obj), "aabb": _aabb_view(obj), "matrix": matrix_of(obj["transform"]), "mesh": self._mesh_url(obj["mesh"], sources)}
 
     def _edit_brief(self, edit):
-        return {"id": edit["id"], "kind": kind_of(edit), "status": edit["status"], "mode": edit["mode"], "cell": edit.get("cell"), "picked": edit.get("picked"), "prompt": edit.get("prompt", ""), "summary": edit.get("summary") or "",
-                "createdAt": edit["createdAt"], "box": edit["box"], "running": self._running(edit["id"])}
+        return {"id": edit["id"], "kind": kind_of(edit), "status": edit["status"], "mode": mode_of(edit), "cell": edit.get("cell"), "selected": selected_of(edit), "prompt": edit.get("prompt", ""), "summary": edit.get("summary") or "",
+                "createdAt": edit["createdAt"], "box": edit.get("box"), "running": self._running(edit["id"])}
 
     def payload(self):
         with self._bench._lock:
@@ -162,27 +162,28 @@ class LevelService:
         level, error = self._try_open(validate=True)
         result["error"] = error
         if level is None:
-            result.update(version=self._version(), objects=[], edits=[], cells=[])
+            result.update(version=self._version(), objects=[], edits=[], cells=[], structures=[])
             return result
         meta = level.scene.data["meta"]
         edits = level_edit.list_edits(level)
         result["batch"] = self._followed_batch(edits)
-        result.update(version=self._version(), bounds=meta["bounds"], grid={"origin": level.origin, "cellSize": level.cell_size}, settings={key: level.setting(key) for key in ("snap", "minBox", "maxBox", "contextMargin")},
+        result.update(version=self._version(), bounds=meta["bounds"], grid={"origin": level.origin, "cellSize": level.cell_size}, settings={key: level.setting(key) for key in ("snap", "minBox", "contextMargin", "overflow")},
                       characterHeight=meta.get("scale", {}).get("characterHeight"), spawn=self._spawn(level),
-                      objects=[self._obj_view(obj) for obj in level.data["objects"]], edits=[self._edit_brief(edit) for edit in reversed(edits)], cells=self._cells(level, edits))
+                      objects=[self._obj_view(obj) for obj in level.data["objects"]], edits=[self._edit_brief(edit) for edit in reversed(edits)], cells=self._cells(level, edits),
+                      structures=self._structures(level, edits))
         return result
 
     def _spawn(self, level): return (level.scene.data.get("navigation") or {}).get("spawn")
 
     def _cells(self, level, edits):
-        """每个非空格子的生成状态：进行中的生成 → active；否则最近一次已接受的生成 → generated；否则 coarse。edited 为格内被已接受的区域修改改动或新增过的物件数。"""
+        """每个非空地形格子的生成状态：进行中的生成 → active；否则最近一次已接受的生成 → generated；否则 coarse。edited 为格内被已接受的区域修改改动或新增过的物件数。"""
         active, generated, edited = {}, {}, set()
         for edit in edits:   # list_edits 按 ID 升序，后面的覆盖前面的即为最近一次
             if kind_of(edit) != KIND_GENERATE:
                 if edit["status"] == "accepted":
                     edited.update(item["id"] for item in edit.get("patch", []) if item["after"] is not None)
                 continue
-            if edit["mode"] != MODE_CELL:
+            if mode_of(edit) != MODE_CELL:
                 continue
             if edit["status"] in level_edit.ACTIVE:
                 active[tuple(edit["cell"])] = edit["id"]
@@ -196,6 +197,29 @@ class LevelService:
             if cell in active:
                 status, edit_id = "active", active[cell]
             views.append({"cell": list(cell), "box": _box_view(level.cell_box(cell)), "objects": [obj["id"] for obj in objects], "status": status, "editId": edit_id, "edited": sum(obj["id"] in edited for obj in objects)})
+        return views
+
+    def _structures(self, level, edits):
+        """来源为形体的每个结构物件的生成状态（群落实例不列入）：进行中的结构生成选中它 → active；否则由已接受的结构生成新增 → generated；否则 coarse。"""
+        forms = level.scene.index("forms")
+        active, generated = {}, {}
+        for edit in edits:   # list_edits 按 ID 升序，后面的覆盖前面的即为最近一次
+            if kind_of(edit) != KIND_GENERATE or mode_of(edit) != MODE_SELECT:
+                continue
+            if edit["status"] in level_edit.ACTIVE:
+                active.update(dict.fromkeys(selected_of(edit), edit["id"]))
+            if edit["status"] == "accepted":
+                generated.update((item["id"], edit["id"]) for item in edit.get("patch", []) if item["before"] is None)
+        views = []
+        for obj in level.data["objects"]:
+            if layer_of(obj) != STRUCTURE or obj.get("source") not in forms:
+                continue
+            status, edit_id = "coarse", None
+            if obj["id"] in generated:
+                status, edit_id = "generated", generated[obj["id"]]
+            if obj["id"] in active:
+                status, edit_id = "active", active[obj["id"]]
+            views.append({"id": obj["id"], "status": status, "editId": edit_id})
         return views
 
     def _version(self): return str(os.stat(os.path.join(self._bench.dir, LEVEL_DIR, LEVEL_FILE)).st_mtime_ns)
@@ -262,7 +286,7 @@ class LevelService:
             obj = objects.get(request["id"])
             if obj is None:
                 continue
-            allowed = allowed_box(level, {**edit, "unlocked": edit["unlocked"] + [obj["id"]]}, obj)
+            allowed = allowed_box(level, {**edit, "selected": selected_of(edit) + [obj["id"]]})
             views.append({"id": obj["id"], "name": obj.get("name") or obj["id"], "reason": request.get("reason", ""), "aabb": _aabb_view(obj), "writeBox": _box_view(allowed)})
         return views
 
@@ -295,37 +319,35 @@ class LevelService:
         if changes is not None:
             counts = {kind: sum(item["kind"] == kind for item in changes) for kind in ("added", "modified", "removed")}
         return {
-            "id": edit_id, "kind": kind_of(edit), "status": status, "mode": edit["mode"], "cell": edit.get("cell"), "prompt": edit.get("prompt", ""), "summary": edit.get("summary") or "", "createdAt": edit["createdAt"], "box": edit["box"], "picked": edit.get("picked"),
+            "id": edit_id, "kind": kind_of(edit), "status": status, "mode": mode_of(edit), "cell": edit.get("cell"), "prompt": edit.get("prompt", ""), "summary": edit.get("summary") or "", "createdAt": edit["createdAt"], "box": edit.get("box"), "selected": selected_of(edit),
             "error": edit.get("error"), "job": dict(job) if job else None, "interrupted": status == "running" and not self._running(edit_id), "hasResult": os.path.isfile(os.path.join(work, RESULT_FILE)),
             "workDir": work, "blend": blend if os.path.isfile(blend) else None, "identities": edit["identities"], "counts": counts, "changes": changes,
             "comparable": (status == "review" and bool(changes)) or (status == "accepted" and can_undo), "canUndo": can_undo, "undoBlocked": undo_blocked,
-            "checks": self._check_views(edit, names), "unlockRequests": self._unlock_requests(level, edit), "renders": self._renders(level, edit_id), "log": self._log(work),
+            "checks": self._check_views(edit, names), "warningNotes": edit.get("warningNotes") or [], "unlockRequests": self._unlock_requests(level, edit), "renders": self._renders(level, edit_id), "log": self._log(work),
         }
 
-    # ---- 选区预演与发起 ----
+    # ---- 快速选取预演与发起 ----
     def _selection(self, body):
-        """请求体里的 (mode, box, picked)，格式不对时 400。"""
-        mode, picked = body.get("mode"), body.get("picked")
-        if mode not in (MODE_BOX, MODE_PICK):
-            raise WorkbenchError(400, "mode 只能是 box 或 pick")
-        if picked is not None and not isinstance(picked, str):
-            raise WorkbenchError(400, "picked 必须是物件 ID")
-        return mode, body.get("box"), picked
+        """请求体里的 (box, selected)，都可缺省；selected 不是字符串列表时 400。box 的成形检查交给 level_edit。"""
+        selected = body.get("selected")
+        if selected is not None and (not isinstance(selected, list) or not all(isinstance(value, str) for value in selected)):
+            raise WorkbenchError(400, "selected 必须是物件 ID 列表")
+        return body.get("box"), selected
 
     def preview(self, body):
-        mode, box, picked = self._selection(body)
+        box, selected = self._selection(body)
         with self._bench._lock:
             level = self._open()
             try:
-                result = level_edit.preview(level, mode, box, picked)
+                result = level_edit.preview(level, box, selected)
             except EditError as error:
                 raise WorkbenchError(400, str(error)) from None
         identities = result["identities"]
-        counts = {identity: sum(value == identity for value in identities.values()) for identity in (EDITABLE, LOCKED, CONTEXT)}
-        return {"box": result["box"], "identities": identities, "counts": counts, "error": result["error"]}
+        counts = {identity: sum(value == identity for value in identities.values()) for identity in (EDITABLE, CONTEXT)}
+        return {"box": result["box"], "selected": result["selected"], "identities": identities, "counts": counts, "range": result["range"], "allowed": result["allowed"], "error": result["error"]}
 
     def create(self, body):
-        mode, box, picked = self._selection(body)
+        box, selected = self._selection(body)
         prompt, agent = body.get("prompt", ""), bool(body.get("agent"))
         if not isinstance(prompt, str):
             raise WorkbenchError(400, "prompt 必须是文字")
@@ -336,7 +358,7 @@ class LevelService:
                 self._require_agent()
             level = self._open()
             with _edit_errors():
-                edit = level_edit.begin(level, mode, box=box, picked=picked, prompt=prompt.strip())
+                edit = level_edit.begin(level, MODE_SELECT, box=box, selected=selected, prompt=prompt.strip())
             self._start(edit["id"], "agent" if agent else "package")
             return self._response(edit["id"])
 
@@ -376,7 +398,7 @@ class LevelService:
             edit = self._load_edit(level, edit_id)
             self._require_idle(edit_id)
             if edit["status"] != "needs-unlock":
-                raise WorkbenchError(409, f"修改 {edit_id} 状态为 {edit['status']}，不能解锁")
+                raise WorkbenchError(409, f"修改 {edit_id} 状态为 {edit['status']}，不能扩选")
             edit.pop("unlockRequests", None)
             with _edit_errors():
                 level_edit.approve_unlock(level, edit, ids)
@@ -443,9 +465,11 @@ class LevelService:
         if kind == "package":
             self._package(level, edit, enter)
             return
-        if kind == "agent" and not level_flow.run_agent(level, edit, bench.agent, bench.blender, say=_silent, lock=bench._lock, on_phase=enter):
+        if kind != "agent":
+            level_flow.review(level, edit, bench.blender, say=_silent, lock=bench._lock, on_phase=enter)
             return
-        level_flow.review(level, edit, bench.blender, say=_silent, lock=bench._lock, on_phase=enter)
+        if level_flow.run_agent(level, edit, bench.agent, bench.blender, say=_silent, lock=bench._lock, on_phase=enter):
+            level_flow.review(level, edit, bench.blender, say=_silent, lock=bench._lock, on_phase=enter, agent=bench.agent)
 
     def _package(self, level, edit, enter):
         """只导出区域包（有 Blender 时再生成 region.blend），状态保持 draft。"""
@@ -468,49 +492,51 @@ class LevelService:
 
     # ---- 批量生成（第 5 节）----
     def _batch_request(self, body):
-        """请求体里的 (cells, picks, prompt, autoAccept, parallel)，格式不对时 400。cells 为 None 表示没有指定格子。"""
-        cells, picks, prompt = body.get("cells"), body.get("picks") or [], body.get("prompt") or ""
+        """请求体里的 (cells, structures, prompt, autoAccept, parallel)，格式不对时 400。cells / structures 为 None 表示没有指定。"""
+        cells, structures, prompt = body.get("cells"), body.get("structures"), body.get("prompt") or ""
         auto_accept, parallel = body.get("autoAccept", False), body.get("parallel", 1)
         if cells is not None and (not isinstance(cells, list) or not all(map(_is_cell, cells))):
             raise WorkbenchError(400, "cells 必须是格子索引 [i, j, k] 的列表")
-        if not isinstance(picks, list) or not all(isinstance(value, str) for value in picks):
-            raise WorkbenchError(400, "picks 必须是物件 ID 列表")
+        if structures is not None and (not isinstance(structures, list) or not all(isinstance(value, str) for value in structures)):
+            raise WorkbenchError(400, "structures 必须是结构物件 ID 列表")
         if not isinstance(prompt, str):
             raise WorkbenchError(400, "prompt 必须是文字")
         if not isinstance(auto_accept, bool):
             raise WorkbenchError(400, "autoAccept 必须是 true 或 false")
         if not _is_int(parallel) or not 1 <= parallel <= MAX_PARALLEL:
             raise WorkbenchError(400, f"parallel 只能是 1–{MAX_PARALLEL}")
-        return cells, picks, prompt.strip(), auto_accept, parallel
+        return cells, structures, prompt.strip(), auto_accept, parallel
 
-    def _units(self, level, cells, picks):
-        """批次单元 [(cell, pick)]，去重后排序：场景有出生点时按单元中心到出生点由近到远，否则按格子索引（点选物件取它所属的格子）。"""
+    def _units(self, level, cells, structures):
+        """批次单元 [(cell, structure)]，去重后排序：场景有出生点时按单元中心到出生点由近到远，否则按格子索引（结构取它中心所在的格子）。"""
         objects = level.index()
-        missing = [pick for pick in picks if pick not in objects]
+        missing = [obj_id for obj_id in structures if obj_id not in objects]
         if missing:
-            raise WorkbenchError(400, f"点选的物件不存在：{'、'.join(missing)}")
+            raise WorkbenchError(400, f"结构物件不存在：{'、'.join(missing)}")
         units = [(cell, None, level.cell_box(cell)) for cell in dict.fromkeys(map(tuple, cells))]
-        units += [(None, pick, box_of(objects[pick])) for pick in dict.fromkeys(picks)]
+        units += [(None, obj_id, box_of(objects[obj_id])) for obj_id in dict.fromkeys(structures)]
         spawn = self._spawn(level)
         if spawn:
             units.sort(key=lambda unit: math.dist(aabb_center(unit[2]), spawn))
         else:
             units.sort(key=lambda unit: unit[0] or level.cell_of(objects[unit[1]]))
-        return [(list(cell) if cell else None, pick) for cell, pick, _ in units]
+        return [(list(cell) if cell else None, structure) for cell, structure, _ in units]
 
     def generate(self, body):
-        cells, picks, prompt, auto_accept, parallel = self._batch_request(body)
+        cells, structures, prompt, auto_accept, parallel = self._batch_request(body)
         with self._bench._lock:
             self._require_agent()
             if self._batch and self._batch["running"]:
                 raise WorkbenchError(409, "已有一批生成在进行")
             level = self._open()
-            if cells is None and not picks:
-                cells = [view["cell"] for view in self._cells(level, level_edit.list_edits(level)) if view["status"] == "coarse"]
-            units = self._units(level, cells or [], picks)
+            if cells is None and structures is None:
+                edits = level_edit.list_edits(level)
+                cells = [view["cell"] for view in self._cells(level, edits) if view["status"] == "coarse"]
+                structures = [view["id"] for view in self._structures(level, edits) if view["status"] == "coarse"]
+            units = self._units(level, cells or [], structures or [])
             if not units:
-                raise WorkbenchError(400, "没有要生成的格子")
-            items = [{"cell": cell, "pick": pick, "state": "pending", "editId": None, "error": None, "blocked": False} for cell, pick in units]
+                raise WorkbenchError(400, "没有要生成的格子或结构")
+            items = [{"cell": cell, "structure": structure, "state": "pending", "editId": None, "error": None, "blocked": False} for cell, structure in units]
             self._batch = {"startedAt": _now(), "running": True, "stopping": False, "autoAccept": auto_accept, "parallel": parallel, "prompt": prompt, "error": None, "failures": 0, "items": items}
             threading.Thread(target=self._run_batch, args=(self._batch,), daemon=True).start()
             return self._payload()
@@ -595,7 +621,7 @@ class LevelService:
         batch.update(stopping=True, error=f"连续 {MAX_FAILURES} 格失败，已停止。先看失败原因，再重新发起。")
 
     def _launch(self, level, batch):
-        """按顺序给 pending 条目取出生成修改并启动 agent，直到运行数达到 parallel。与进行中的修改范围冲突（相邻格）的留到下一轮。"""
+        """按顺序给 pending 条目取出生成修改并启动 agent，直到运行数达到 parallel。与进行中的修改范围冲突（相邻格、相互接触的结构）的留到下一轮。"""
         running = sum(item["state"] == "running" for item in batch["items"])
         if running >= batch["parallel"]:
             return
@@ -606,9 +632,8 @@ class LevelService:
                 return
             if item["state"] != "pending" or item.get("waiting") == active:
                 continue
-            mode = MODE_CELL if item["cell"] is not None else MODE_PICK
             try:
-                edit = level_edit.begin(level, mode, picked=item["pick"], cell=item["cell"], prompt=batch["prompt"], kind=KIND_GENERATE)
+                edit = self._begin_unit(level, item, batch["prompt"])
             except EditError as error:
                 if CONFLICT_MARK in str(error):
                     item.update(blocked=True, waiting=active)
@@ -619,6 +644,12 @@ class LevelService:
             active = sorted(active + [edit["id"]])
             self._start(edit["id"], "agent")
             running += 1
+
+    def _begin_unit(self, level, item, prompt):
+        """取出批次单元：格子按整格生成，结构按选中这一个结构生成。"""
+        if item["cell"] is not None:
+            return level_edit.begin(level, MODE_CELL, cell=item["cell"], prompt=prompt, kind=KIND_GENERATE)
+        return level_edit.begin(level, MODE_SELECT, selected=[item["structure"]], prompt=prompt, kind=KIND_GENERATE)
 
     def _close_if_done(self, batch):
         """没有 running 且（没有 pending 或已在停止）时结束；停止时剩下的 pending 记为 skipped。"""

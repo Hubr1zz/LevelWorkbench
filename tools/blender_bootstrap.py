@@ -3,7 +3,8 @@
 blender -b --factory-startup --python tools/blender_bootstrap.py -- <scene.json> <out_dir> [--cell-size X Y Z]
 
 把形体与群落实例的代理体写成 <out_dir>/meshes/*.glb 与 <out_dir>/manifest.json。物件条目不含 aabb，由 tools/level_bootstrap.py 补上。
-不超过一格的、或超过一格但可豁免的物件共用模板网格（局部空间）；超过一格的非豁免物件沿格面切开，每块一个世界空间网格。
+地形（水平铺开的形体：X 或 Y 跨度超过一格、Z 跨度不超过一格高）沿格面切开，每块一个世界空间网格，标 layer terrain；
+其余形体与全部群落实例是结构，不论多大都整件写入、共用模板网格（局部空间），标 layer structure。
 地形基底与水体不转换。
 """
 import argparse
@@ -41,7 +42,7 @@ class Owner:
     name: str
     transform: dict   # 写入 level.json 的变换
     nav: str
-    exempt: bool
+    is_form: bool     # 形体才可能是地形，群落实例一律是结构
 
     @property
     def object_key(self): return self.id.replace("#", ".")
@@ -51,10 +52,9 @@ def _form_owner(form):
     transform = form.get("transform", {})
     data = {"position": transform.get("position", [0.0, 0.0, 0.0]), **{key: transform[key] for key in ("rotationDeg", "scale") if key in transform}}
     nav = form.get("nav", "auto")
-    exempt = form.get("role") in level.EXEMPT_ROLES or nav == level.EXEMPT_NAV
     if "proxy" in form:
-        return Owner(form["id"], form["id"], {"id": form["id"], "proxy": form["proxy"]}, form.get("name", form["id"]), data, nav, exempt)
-    return Owner(form["id"], form["template"], {"id": form["template"], "template": form["template"]}, form.get("name", form["id"]), data, nav, exempt)
+        return Owner(form["id"], form["id"], {"id": form["id"], "proxy": form["proxy"]}, form.get("name", form["id"]), data, nav, True)
+    return Owner(form["id"], form["template"], {"id": form["template"], "template": form["template"]}, form.get("name", form["id"]), data, nav, True)
 
 
 def _instance_owner(colony, instance):
@@ -62,7 +62,7 @@ def _instance_owner(colony, instance):
     name = f"{colony['name']} {instance['id'].split('#')[1]}" if colony.get("name") else instance["id"]
     data = {"position": instance["position"], "rotationDeg": [0, 0, instance["rotZ"]], "scale": instance["scale"]}
     nav = colony.get("nav", "auto")
-    return Owner(instance["id"], key, {"id": key, "template": key}, name, data, nav, nav == level.EXEMPT_NAV)
+    return Owner(instance["id"], key, {"id": key, "template": key}, name, data, nav, False)
 
 
 def owners(scene):
@@ -171,6 +171,13 @@ def split(bm, box, origin, cell_size):
 def is_open(bm): return any(not edge.is_manifold for edge in bm.edges)
 
 
+def is_terrain(owner, box, cell_size):
+    """地形：形体的世界包围盒 X 或 Y 跨度大于格子边长，且 Z 跨度不超过格子高。"""
+    extent = [box[1][i] - box[0][i] for i in range(3)]
+    spread = extent[0] > cell_size[0] + level.EPSILON or extent[1] > cell_size[1] + level.EPSILON
+    return owner.is_form and spread and extent[2] <= cell_size[2] + level.EPSILON
+
+
 class Bootstrap:
     def __init__(self, scene, out_dir, cell_size):
         self.scene = scene
@@ -211,14 +218,11 @@ class Bootstrap:
             self.shared[owner.key] = self._export(local, owner.key)
         return self.shared[owner.key]
 
-    def _add(self, owner, obj_id, mesh, transform, oversized):
+    def _add(self, owner, obj_id, mesh, transform, layer):
         if obj_id in self._ids:
             raise BootstrapError(f"物件 ID 冲突：{obj_id}（来源 {owner.id}）")
         self._ids.add(obj_id)
-        obj = {"id": obj_id, "name": owner.name, "source": owner.id, "mesh": mesh, "transform": transform, "nav": owner.nav}
-        if oversized:
-            obj["oversized"] = True
-        self.objects.append(obj)
+        self.objects.append({"id": obj_id, "name": owner.name, "source": owner.id, "mesh": mesh, "transform": transform, "nav": owner.nav, "layer": layer})
 
     def _convert(self, owner):
         local = self._local(owner)
@@ -227,10 +231,9 @@ class Bootstrap:
             return
         matrix = matrix_of(mathutil.make_transform(owner.transform["position"], owner.transform.get("rotationDeg"), owner.transform.get("scale")))
         box = mathutil.aabb_of_points([matrix @ vert.co for vert in local.verts])
-        fits = all(box[1][i] - box[0][i] <= self.cell_size[i] + level.EPSILON for i in range(3))
         object_id = f"o_{owner.object_key}"
-        if fits or owner.exempt:
-            self._add(owner, object_id, self._shared_mesh(owner, local), owner.transform, not fits)
+        if not is_terrain(owner, box, self.cell_size):
+            self._add(owner, object_id, self._shared_mesh(owner, local), owner.transform, level.STRUCTURE)
             return
         world = local.copy()
         world.transform(matrix)
@@ -241,7 +244,7 @@ class Bootstrap:
             self.open_pieces += is_open(piece)
             mesh = self._export(piece, f"{owner.object_key}.{suffix}")
             piece.free()
-            self._add(owner, f"{object_id}.{suffix}", mesh, {"position": [0.0, 0.0, 0.0]}, False)
+            self._add(owner, f"{object_id}.{suffix}", mesh, {"position": [0.0, 0.0, 0.0]}, level.TERRAIN)
 
     def manifest(self): return {"cellSize": list(self.cell_size), "objects": self.objects, "failed": self.failed, "openPieces": self.open_pieces}
 

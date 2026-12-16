@@ -1,4 +1,4 @@
-"""区域修改的编排：导出区域包、让 agent 修改、合并校验、几何检查与前后对比图。命令行（tools/region_edit.py）与工作台共用。
+"""区域修改的编排：导出区域包、让 agent 修改、合并校验、几何检查、告警回传与前后对比图。命令行（tools/region_edit.py）与工作台共用。
 
 输出统一走 say；持锁的短段落读写 edit.json / level.json，跑 agent 与 Blender 的长段落不持锁。
 """
@@ -16,9 +16,9 @@ sys.path[:0] = [ROOT, os.path.join(ROOT, "tools")]
 
 from artpipeline import level_edit  # noqa: E402
 from artpipeline.level import write_json  # noqa: E402
-from artpipeline.level_edit import Merge, edit_dir, set_status, work_dir  # noqa: E402
+from artpipeline.level_edit import Merge, edit_dir, save_edit, set_status, work_dir  # noqa: E402
 from artpipeline.model import load_json  # noqa: E402
-from artpipeline.region import BLEND_FILE, HELPER_FILE, REGION_FILE, RENDER_DIR, RESULT_FILE, check_data, export_package, package_images, preview_data, task_text  # noqa: E402
+from artpipeline.region import BLEND_FILE, CHECKS_FILE, HELPER_FILE, REGION_FILE, RENDER_DIR, RESULT_FILE, check_data, export_package, package_images, preview_data, task_text, warning_text  # noqa: E402
 from artpipeline.report import SEVERITY_KEYS, format_report  # noqa: E402
 from check_all import BLENDER_TIMEOUT  # noqa: E402
 
@@ -31,6 +31,7 @@ VIEWS = ("iso_a", "iso_b", "top", "cut_x", "cut_y")
 OUTPUT_TAIL = 2000
 SKIP_TAIL = 300
 NO_LOCK = contextlib.nullcontext()
+UNSENT_WARNINGS = ("edit.geometry-skipped",)   # 检查没跑成，agent 改不了，不回传
 
 
 @dataclass
@@ -52,6 +53,7 @@ def run_agent(level, edit, agent, blender, say=print, lock=NO_LOCK, on_phase=Non
     with lock:
         work = export_package(level, edit, blender)
         edit["agent"] = {"name": agent.name, "model": getattr(agent, "model", None)}
+        edit.pop("warningRound", None)  # 区域包已重建，告警回传重新计数
         set_status(level, edit, "running")
         task = task_text(level, edit)
     say(f"{agent.name} 正在修改 {edit['id']}，过程输出写入 {os.path.join(work, AGENT_LOG)}")
@@ -131,11 +133,39 @@ def build_blend(work, blender, say=print):
 
 def print_requests(requests, say=print):
     for request in requests:
-        say(f"申请解锁 {request['id']}：{request['reason']}")
+        say(f"申请加入选取 {request['id']}：{request['reason']}")
 
 
-def review(level, edit, blender, say=print, lock=NO_LOCK, on_phase=None):
-    """合并校验 agent 的结果，按结果把状态置为 needs-unlock / failed / review。"""
+def warning_items(report):
+    """回传 agent 的告警（4.2）：[{code, message, target, position?}]，position 取条目的第一个位置标记；几何检查没有运行的不回传。"""
+    items = []
+    for entry in report.entries["warnings"]:
+        if entry["code"] in UNSENT_WARNINGS:
+            continue
+        item = {"code": entry["code"], "message": entry["message"], "target": entry.get("target")}
+        if entry.get("points"):
+            item["position"] = entry["points"][0]["at"]
+        items.append(item)
+    return items
+
+
+def _warning_round(level, edit, agent, warnings, blender, say, lock, on_phase):
+    """告警写进 work/checks.json 后让 agent 在同一个 work/ 里再跑一轮（不重建区域包），之后重新合并与校验。"""
+    say(f"有 {len(warnings)} 条告警，交回 {agent.name} 判断（{CHECKS_FILE}）")
+    _enter(on_phase, "warnings")
+    try:
+        agent.edit(warning_text(edit, warnings), work_dir(level, edit["id"]))
+    except AgentError as error:
+        with lock:
+            edit["error"] = f"告警回传时 agent 失败：{error}"
+            save_edit(level, edit)
+        say(edit["error"])
+    return review(level, edit, blender, say, lock, on_phase, agent)
+
+
+def review(level, edit, blender, say=print, lock=NO_LOCK, on_phase=None, agent=None):
+    """合并校验 agent 的结果，按结果把状态置为 needs-unlock / failed / review。
+    给了 agent 时：没有错误但有告警、且这个修改还没回传过（warningRound 为 0），先把告警交回 agent 再跑一轮，只回传一轮。"""
     _enter(on_phase, "merge")
     with lock:
         level.reload()  # agent 可能跑了几分钟，期间 level.json 可能被别的修改改过
@@ -162,6 +192,16 @@ def review(level, edit, blender, say=print, lock=NO_LOCK, on_phase=None):
             set_status(level, edit, "failed")
             say("修改失败：校验未通过")
             return Outcome(1, merged)
+        edit["warningNotes"] = result.get("warningNotes", [])  # 合并没有错误时 result 已通过结构校验
+        warnings = []
+        if agent is not None and edit.get("warningRound", 0) == 0:
+            warnings = warning_items(merged.report)
+        if warnings:
+            write_json(os.path.join(work_dir(level, edit["id"]), CHECKS_FILE), warnings)
+            edit["warningRound"] = 1
+            set_status(level, edit, "running")
+    if warnings:
+        return _warning_round(level, edit, agent, warnings, blender, say, lock, on_phase)
     pngs = []
     if blender:
         _enter(on_phase, "render")

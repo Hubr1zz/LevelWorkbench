@@ -1,4 +1,4 @@
-"""区域修改事务（区域编辑规范 v0 第 4 节）：取出、解锁、合并、接受、丢弃与撤销。不调用 Blender 与 agent。"""
+"""区域修改事务（区域编辑规范 v0 第 4 节）：选取、取出、扩选、合并、接受、丢弃与撤销。不调用 Blender 与 agent。"""
 import copy
 import math
 import os
@@ -8,25 +8,22 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from .glb import GlbError
-from .level import (CONTEXT, EDIT_DIR, EDITABLE, LOCKED, MESH_DIR, MODE_BOX, MODE_CELL, MODE_PICK, EPSILON, allowed_box, box_inside, box_of, boxes_touch, check_object_bounds,
-                    check_object_size, classify, entry_hash, file_hash, object_aabb, read_box, rounded, valid_sources, write_boxes, write_json)
+from .level import (CONTEXT, EDIT_DIR, EDITABLE, KIND_EDIT, KIND_GENERATE, MESH_DIR, MODE_CELL, MODE_SELECT, STRUCTURE, TERRAIN, EditError, allowed_box, box_inside, box_of,
+                    boxes_touch, check_object_bounds, check_terrain_size, classify, editable_ids, entry_hash, file_hash, kind_of, layer_of, mode_of, object_aabb, read_box, rounded,
+                    select_by_box, selected_of, selection_box, valid_sources, write_json)
 from .model import load_json
 from .report import Report
 from .schema import check_schema
 
 STATUSES = ("draft", "running", "needs-unlock", "review", "accepted", "rejected", "failed", "undone")
 ACTIVE = ("draft", "running", "needs-unlock", "review")
-KIND_EDIT, KIND_GENERATE = "edit", "generate"   # 区域修改 / 分块生成（第 5 节）
 KINDS = (KIND_EDIT, KIND_GENERATE)
 GENERATE_INVALID = "edit.generate-invalid"
 EDIT_FILE = "edit.json"
 WORK_DIR = "work"
 EDIT_ID = re.compile(r"e(\d+)")
-IDENTITY_NAMES = {EDITABLE: "可改", LOCKED: "锁定", CONTEXT: "上下文"}
-
-
-class EditError(Exception):
-    """修改无法进行，消息为中文说明。"""
+IDENTITY_NAMES = {EDITABLE: "可改", CONTEXT: "上下文"}
+STRUCTURE_ONLY = "结构生成一次只能选一个结构物件"
 
 
 @dataclass
@@ -45,9 +42,6 @@ def work_dir(level, edit_id): return os.path.join(edit_dir(level, edit_id), WORK
 
 
 def load_edit(level, edit_id): return load_json(os.path.join(edit_dir(level, edit_id), EDIT_FILE))
-
-
-def kind_of(edit): return edit.get("kind", KIND_EDIT)  # 早于分块生成的记录没有 kind
 
 
 def save_edit(level, edit): write_json(os.path.join(edit_dir(level, edit["id"]), EDIT_FILE), edit)
@@ -73,100 +67,100 @@ def _is_number(value): return isinstance(value, (int, float)) and not isinstance
 def _shaped_box(box):
     """成形检查：给出 min / max 各三个有限数，且 min 每轴小于 max。"""
     if not isinstance(box, dict) or not all(isinstance(box.get(key), (list, tuple)) and len(box[key]) == 3 and all(map(_is_number, box[key])) for key in ("min", "max")):
-        raise EditError("框选修改必须给出 box：{min: [x, y, z], max: [x, y, z]}")
+        raise EditError("选框必须是 {min: [x, y, z], max: [x, y, z]}")
     low, high = list(box["min"]), list(box["max"])
     if any(high[i] - low[i] <= 0 for i in range(3)):
         raise EditError(f"box 的 min 必须小于 max：{low} / {high}")
     return {"min": low, "max": high}
 
 
-def _check_edges(level, box):
-    """边长检查：各边不小于 minBox、不超过 maxBox。"""
-    edges = [box["max"][i] - box["min"][i] for i in range(3)]
-    min_box, max_box = level.setting("minBox"), level.setting("maxBox")
-    if any(edge < min_box - EPSILON for edge in edges):
-        raise EditError(f"box 边长 {edges} 小于下限 {min_box}")
-    if any(edges[i] > max_box[i] + EPSILON for i in range(3)):
-        raise EditError(f"box 边长 {edges} 超过上限 {max_box}")
+def _selection(level, box, selected):
+    """选取模式的 (box, selected)：box 可缺省；selected 为 None 时按 box 快速选取，给出时必须都是已有物件。"""
+    if box is not None:
+        box = _shaped_box(box)
+    if selected is None and box is None:
+        return None, []
+    if selected is None:
+        return box, select_by_box(level, box)
+    objects = level.index()
+    missing = [obj_id for obj_id in selected if obj_id not in objects]
+    if missing:
+        raise EditError(f"选中的物件不存在：{'、'.join(missing)}")
+    return box, list(dict.fromkeys(selected))
 
 
-def _checked_box(level, box):
-    """框选 box：min < max，各边不小于 minBox、不超过 maxBox。"""
-    shaped = _shaped_box(box)
-    _check_edges(level, shaped)
-    return shaped
+def _cell_target(level, cell):
+    if cell is None or len(cell) != 3 or not all(isinstance(value, int) and not isinstance(value, bool) for value in cell):
+        raise EditError(f"格子必须是三个整数：{cell}")
+    low, high = level.cell_box(cell)
+    return {"min": low, "max": high}
 
 
-def _start_box(level, mode, box, picked, cell):
-    if mode == MODE_BOX:
-        return _checked_box(level, box)
-    if mode == MODE_PICK:
-        obj = level.index().get(picked)
-        if obj is None:
-            raise EditError(f"点选的物件不存在：{picked}")
-        return {"min": list(obj["aabb"]["min"]), "max": list(obj["aabb"]["max"])}
-    if mode == MODE_CELL:
-        if cell is None or len(cell) != 3 or not all(isinstance(value, int) for value in cell):
-            raise EditError(f"格子必须是三个整数：{cell}")
-        low, high = level.cell_box(cell)
-        return {"min": low, "max": high}
-    raise EditError(f"未知的修改方式：{mode}")
+def _ranges(level, edit):
+    """(允许范围, 读取范围, 可改 ID 集合)；选取已无法成立（选中的物件都不在了且没有选框）时为 None。"""
+    try:
+        return allowed_box(level, edit), read_box(level, edit), set(editable_ids(level, edit))
+    except EditError:
+        return None
 
 
 def _check_conflicts(level, edit):
-    """4.5 并行：本修改的写入范围与其他进行中修改的读取范围互不接触，反之亦然。"""
-    writes, reads = write_boxes(level, edit), read_box(level, edit)
+    """4.5 并行：本修改的允许范围与其他进行中修改的读取范围互不接触，反之亦然，且没有共同的可改物件。"""
+    writes, reads, owned = allowed_box(level, edit), read_box(level, edit), set(editable_ids(level, edit))
     for other in list_edits(level):
         if other["id"] == edit["id"] or other["status"] not in ACTIVE:
             continue
-        other_reads = read_box(level, other)
-        if any(boxes_touch(box, other_reads) for box in writes) or any(boxes_touch(box, reads) for box in write_boxes(level, other)):
+        ranges = _ranges(level, other)
+        if ranges is None:
+            continue
+        other_writes, other_reads, other_owned = ranges
+        if boxes_touch(writes, other_reads) or boxes_touch(other_writes, reads) or owned & other_owned:
             raise EditError(f"与进行中的修改 {other['id']} 范围冲突，需等它结束或换一个区域")
 
 
-def preview(level, mode, box=None, picked=None):
-    """不落盘的取出预演：返回 {"mode", "box", "identities", "error"}。box 不成形（缺字段、不是数、min 不小于 max）或点选物件不存在时抛 EditError；边长越限、与进行中的修改冲突记在 error 里，identities 照常给出。"""
-    if mode not in (MODE_BOX, MODE_PICK):
-        raise EditError(f"未知的修改方式：{mode}")
-    if mode == MODE_BOX:
-        box = _shaped_box(box)
-    else:
-        box = _start_box(level, mode, None, picked, None)
-    draft = {"id": "", "mode": mode, "box": box, "unlocked": [], "status": "draft"}
-    if mode == MODE_PICK:
-        draft["picked"] = picked
-    identities = classify(level, draft)
+def _box_view(box): return {"min": list(box[0]), "max": list(box[1])}
+
+
+def preview(level, box=None, selected=None):
+    """不落盘的选取预演：返回 {"box", "selected", "identities", "range", "allowed", "error"}。
+    box 不成形、selected 里有不存在的物件、什么都没选时抛 EditError；与进行中的修改冲突记在 error 里，其余照常给出。"""
+    box, selected = _selection(level, box, selected)
+    draft = {"id": "", "kind": KIND_EDIT, "mode": MODE_SELECT, "box": box, "selected": selected, "unlocked": [], "status": "draft"}
+    selected_range = selection_box(level, draft)
     error = None
     try:
-        if mode == MODE_BOX:
-            _check_edges(level, box)
         _check_conflicts(level, draft)
     except EditError as caught:
         error = str(caught)
-    return {"mode": mode, "box": box, "identities": identities, "error": error}
+    return {"box": box, "selected": selected, "identities": classify(level, draft), "range": _box_view(selected_range), "allowed": _box_view(allowed_box(level, draft)), "error": error}
 
 
-def _check_generate_target(level, mode, picked, cell):
-    """生成的取出方式：整格（该格要有可改物件）或点选一个 oversized 物件。"""
-    if mode == MODE_BOX:
-        raise EditError("生成只能按格子或点选超大物件")
-    if mode == MODE_CELL and not level.cells().get(tuple(cell)):
-        raise EditError("这一格没有可生成的物件")
-    if mode == MODE_PICK and not level.index()[picked].get("oversized"):
-        raise EditError("只有超大物件可以单独生成，其余按格子生成")
+def _check_generate_target(level, edit):
+    """生成的取出方式：整格（该格要有地形物件），或选中恰好一个结构物件。"""
+    if mode_of(edit) == MODE_CELL:
+        if not level.cells().get(tuple(edit["cell"])):
+            raise EditError("这一格没有可生成的地形物件")
+        return
+    objects = level.index()
+    selected = edit["selected"]
+    if len(selected) != 1 or layer_of(objects[selected[0]]) != STRUCTURE:
+        raise EditError(STRUCTURE_ONLY)
 
 
-def begin(level, mode, box=None, picked=None, cell=None, prompt="", kind=KIND_EDIT):
-    """取出：建立 edits/<editId>/，记录身份与快照。kind 为 generate 时是分块生成（第 5 节）。"""
+def begin(level, mode, box=None, selected=None, cell=None, prompt="", kind=KIND_EDIT):
+    """取出：建立 edits/<editId>/，记录身份与快照。select 模式下 selected 为 None 时按 box 快速选取；kind 为 generate 时是分块生成（第 5 节）。"""
     if kind not in KINDS:
         raise EditError(f"未知的修改类型：{kind}")
-    edit = {"id": _next_id(level), "createdAt": datetime.now().astimezone().isoformat(timespec="seconds"), "kind": kind, "mode": mode, "box": _start_box(level, mode, box, picked, cell)}
+    edit = {"id": _next_id(level), "createdAt": datetime.now().astimezone().isoformat(timespec="seconds"), "kind": kind, "mode": mode}
+    if mode == MODE_SELECT:
+        edit["box"], edit["selected"] = _selection(level, box, selected)
+    elif mode == MODE_CELL:
+        edit.update(box=_cell_target(level, cell), cell=list(cell))
+    else:
+        raise EditError(f"未知的修改方式：{mode}")
+    selection_box(level, edit)  # 什么都没选时在这里报错
     if kind == KIND_GENERATE:
-        _check_generate_target(level, mode, picked, cell)
-    if mode == MODE_PICK:
-        edit["picked"] = picked
-    if mode == MODE_CELL:
-        edit["cell"] = list(cell)
+        _check_generate_target(level, edit)
     edit.update(prompt=prompt, status="draft", unlocked=[])
     _check_conflicts(level, edit)
     snapshot = {"objects": {obj["id"]: entry_hash(obj) for obj in level.data["objects"]}, "meshes": level.mesh_hashes()}
@@ -177,20 +171,18 @@ def begin(level, mode, box=None, picked=None, cell=None, prompt="", kind=KIND_ED
 
 
 def approve_unlock(level, edit, ids):
-    """用户同意解锁：box 不变，把这些锁定物件加进可改集合（4.3）。"""
-    if edit["mode"] != MODE_BOX:
-        raise EditError("只有框选修改可以解锁物件")
+    """用户同意扩选：把这些上下文物件加进 selected（同时记入 unlocked），范围随之重算（4.3）。"""
+    if mode_of(edit) != MODE_SELECT:
+        raise EditError("只有选取修改可以扩选")
     if edit["status"] not in ACTIVE:
-        raise EditError(f"修改 {edit['id']} 状态为 {edit['status']}，不能解锁")
-    identities, objects = classify(level, edit), level.index()
+        raise EditError(f"修改 {edit['id']} 状态为 {edit['status']}，不能扩选")
+    identities = classify(level, edit)
     for obj_id in ids:
-        if identities.get(obj_id) != LOCKED:
-            raise EditError(f"物件 {obj_id} 不是锁定物件，不能解锁")
-        if objects[obj_id].get("oversized"):
-            raise EditError(f"oversized 物件 {obj_id} 不能通过申请解锁")
-    candidate = {**edit, "unlocked": list(dict.fromkeys(edit["unlocked"] + list(ids)))}
+        if identities.get(obj_id) != CONTEXT:
+            raise EditError(f"物件 {obj_id} 不是上下文物件，不能加入选取")
+    candidate = {**edit, "selected": list(dict.fromkeys(selected_of(edit) + list(ids))), "unlocked": list(dict.fromkeys(edit.get("unlocked", []) + list(ids)))}
     _check_conflicts(level, candidate)
-    edit.update(unlocked=candidate["unlocked"], status="draft")
+    edit.update(selected=candidate["selected"], unlocked=candidate["unlocked"], status="draft")
     edit["identities"] = classify(level, edit)
     save_edit(level, edit)
     return edit
@@ -266,14 +258,11 @@ class _Merger:
     def check_unlock_requests(self, requests):
         for request in requests:
             obj_id = request["id"]
-            if self.edit["mode"] != MODE_BOX:
-                self._error("edit.result-invalid", f"只有框选修改可以申请解锁：{obj_id}", obj_id)
+            if mode_of(self.edit) != MODE_SELECT:
+                self._error("edit.result-invalid", f"只有选取修改可以申请扩选：{obj_id}", obj_id)
                 continue
-            if self.identities.get(obj_id) != LOCKED:
-                self._error("edit.result-invalid", f"申请解锁的 {obj_id} 不是锁定物件（{IDENTITY_NAMES.get(self.identities.get(obj_id), '区域包之外')}）", obj_id)
-                continue
-            if self.objects[obj_id].get("oversized"):
-                self._error("edit.result-invalid", f"oversized 物件 {obj_id} 不能通过申请解锁", obj_id)
+            if self.identities.get(obj_id) != CONTEXT:
+                self._error("edit.result-invalid", f"申请加入选取的 {obj_id} 不是上下文物件（{IDENTITY_NAMES.get(self.identities.get(obj_id), '区域包之外')}）", obj_id)
 
     def apply(self, result):
         modify, remove = result.get("modify", []), result.get("remove", [])
@@ -308,7 +297,7 @@ class _Merger:
         removed = set(result.get("remove", []))
         for obj_id in editable:
             if obj_id not in removed:
-                self._error(GENERATE_INVALID, f"生成要替换整格，可改物件 {obj_id} 没有被删除", obj_id)
+                self._error(GENERATE_INVALID, f"生成要替换全部可改物件，{obj_id} 没有被删除", obj_id)
         sources = sorted({self.objects[obj_id]["source"] for obj_id in editable if "source" in self.objects[obj_id]})
         for index, item in enumerate(result.get("add", [])):
             target = f"add[{index}]"
@@ -332,9 +321,12 @@ class _Merger:
     def _modified(self, item):
         old = self.objects[item["id"]]
         entry = copy.deepcopy(old)
-        entry.update({key: copy.deepcopy(item[key]) for key in ("mesh", "transform", "nav") if key in item})
+        entry.pop("oversized", None)  # 已废弃，新写出的条目不再带
+        entry.update({key: copy.deepcopy(item[key]) for key in ("mesh", "transform", "nav", "layer") if key in item})
         if "mesh" not in item and "transform" not in item:
-            return entry  # 只改 nav：几何没变，不重算也不重查范围
+            if layer_of(entry) == TERRAIN and layer_of(old) != TERRAIN:
+                check_terrain_size(self.level, entry, self.report, item["id"])
+            return entry  # 只改 nav / layer：几何没变，不重算也不重查范围
         mesh_file = self.level.resolve(old["mesh"])
         if "mesh" in item:
             resolved = self._resolve_mesh(item["mesh"], item["id"])
@@ -344,7 +336,7 @@ class _Merger:
         entry["aabb"] = self._aabb(mesh_file, entry["transform"], item["id"])
         if entry["aabb"] is None:
             return None
-        self._check_entry(entry, old, item["id"])
+        self._check_entry(entry, item["id"])
         return entry
 
     def _added(self, index, item):
@@ -357,16 +349,20 @@ class _Merger:
         if resolved is None:
             return None
         mesh_file, entry["mesh"] = resolved
-        entry.update(transform=copy.deepcopy(item["transform"]), nav=item["nav"])
-        if kind_of(self.edit) == KIND_GENERATE and self.edit["mode"] == MODE_PICK:
-            entry["oversized"] = True  # 超大物件的替代物仍是超大物件：整体锁定，不归入格子
+        entry.update(transform=copy.deepcopy(item["transform"]), nav=item["nav"], layer=self._layer(item))
         entry["aabb"] = self._aabb(mesh_file, entry["transform"], target)
         if entry["aabb"] is None:
             return None
-        self._check_entry(entry, None, target)
-        if kind_of(self.edit) == KIND_GENERATE and self.edit["mode"] == MODE_CELL and self.level.cell_of(entry) != tuple(self.edit["cell"]):
+        self._check_entry(entry, target)
+        if kind_of(self.edit) == KIND_GENERATE and mode_of(self.edit) == MODE_CELL and self.level.cell_of(entry) != tuple(self.edit["cell"]):
             self._error(GENERATE_INVALID, f"{target} 的包围盒中心不在本格内，会被算成邻格的物件", target)
         return entry
+
+    def _layer(self, item):
+        """新增物件的层：整格生成为地形，结构生成为结构（忽略 agent 写的）；普通修改取 agent 写的，缺省为结构。"""
+        if kind_of(self.edit) != KIND_GENERATE:
+            return item.get("layer", STRUCTURE)
+        return TERRAIN if mode_of(self.edit) == MODE_CELL else STRUCTURE
 
     def _resolve_mesh(self, mesh, target):
         """work/ 内的 .glb → (绝对源路径, 目标相对路径)；不合法时记错并返回 None。"""
@@ -404,11 +400,11 @@ class _Merger:
             return None
         return {"min": low, "max": high}
 
-    def _check_entry(self, entry, before, target):
-        allowed = allowed_box(self.level, self.edit, before)
+    def _check_entry(self, entry, target):
+        allowed = allowed_box(self.level, self.edit)
         if not box_inside(box_of(entry), allowed):
             self._error("edit.out-of-box", f"物件包围盒 {rounded(entry['aabb']['min'])} ~ {rounded(entry['aabb']['max'])} 超出允许范围 {rounded(allowed[0])} ~ {rounded(allowed[1])}", target)
-        check_object_size(self.level, entry, self.report, target)
+        check_terrain_size(self.level, entry, self.report, target)
         check_object_bounds(self.level, entry, self.report, target)
 
 
@@ -436,7 +432,7 @@ def accept(level, edit, merged):
     if edit["status"] not in ACTIVE:
         raise EditError(f"修改 {edit['id']} 状态为 {edit['status']}，不能接受")
     if merged.report.errors or merged.unlock_requests or merged.objects is None:
-        raise EditError("合并结果有错误或待处理的解锁申请，不能接受")
+        raise EditError("合并结果有错误或待处理的扩选申请，不能接受")
     require_state(level, merged.patch, "before", "物件 {id} 在合并之后又被改动，需要重新合并")
     pending = [(source, level.resolve(destination), destination) for source, destination in merged.files]
     for source, target, destination in pending:

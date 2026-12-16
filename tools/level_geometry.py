@@ -92,7 +92,7 @@ class _Check:
         self.data = data
         self.report = report
         self.tolerance = scene.tolerance
-        self.box = data["box"]["min"], data["box"]["max"]
+        self.allowed = data["allowed"]["min"], data["allowed"]["max"]
         self.kinds = {item["id"]: item["kind"] for item in data["patch"]}
         self.meshes = {}
         self.before = None
@@ -184,12 +184,12 @@ class _Check:
         self._check_leaks(after)
 
     def _check_regressed(self, before, after):
-        """6.2：修改前可达、box 之外的候选，修改后同一格同一高度（容差内）也要可达。"""
+        """6.2：修改前可达、允许范围之外的候选，修改后同一格同一高度（容差内）也要可达。"""
         reachable = {}
         for cell, z, category in zip(after.cells, after.zs, after.categories):
             if category == WALKABLE:
                 reachable.setdefault(cell, []).append(z)
-        inside = expand_box(self.box, self.tolerance)  # 贴着 box 表面的点（点选时就是物件顶面）算在 box 内
+        inside = expand_box(self.allowed, self.tolerance)  # 贴着允许范围表面的点算在范围内
         lost = []
         for cell, z, category in zip(before.cells, before.zs, before.categories):
             point = (*before.grid.center(*cell), z)
@@ -197,15 +197,15 @@ class _Check:
                 continue
             lost.append(point)
         if lost:
-            self._warn("edit.nav-regressed", f"修改前可达的 {len(lost)} 个可站立点（box 之外）修改后不再可达，例如 {'、'.join(map(_point, lost[:EXAMPLES]))}", points=[_mark(point) for point in lost[:MARK_LIMIT]])
+            self._warn("edit.nav-regressed", f"修改前可达的 {len(lost)} 个可站立点（允许范围之外）修改后不再可达，例如 {'、'.join(map(_point, lost[:EXAMPLES]))}", points=[_mark(point) for point in lost[:MARK_LIMIT]])
 
     def _check_leaks(self, after):
-        """6.1：box 外扩 margin 内修改后的可站立候选，从眼高向均匀方向发射射线；修改前全部被挡住、修改后有射线射出场景的记为新增漏洞。
+        """6.1：允许范围外扩 margin 内修改后的可站立候选，从眼高向均匀方向发射射线；修改前全部被挡住、修改后有射线射出场景的记为新增漏洞。
 
         修改前就有射线射出的开放空间不算：深渊、室外里任何拆除都会多出几条射出的视线，没有判断价值。
         修改前眼点埋在实体里的也不算：那是拆掉实体后新露出的站立点，不是原有空间漏了。
         """
-        area = expand_box(self.box, self.data["margin"])
+        area = expand_box(self.allowed, self.data["margin"])
         height = navigation.Character(self.scene).height
         bounds = self.scene.data["meta"]["bounds"]
         distance = mathutil.length(mathutil.sub(bounds["max"], bounds["min"]))

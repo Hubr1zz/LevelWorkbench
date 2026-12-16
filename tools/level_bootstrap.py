@@ -64,10 +64,9 @@ def _level_data(scene, out_dir, manifest):
 
 
 def _summary(objects, manifest):
-    pieces = sum(obj["id"] != "o_" + obj["source"].replace("#", ".") for obj in objects)
-    oversized = sum(bool(obj.get("oversized")) for obj in objects)
+    terrain = sum(level.layer_of(obj) == level.TERRAIN for obj in objects)
     meshes = len({obj["mesh"] for obj in objects})
-    line = f"固化完成：物件 {len(objects)} 个（切块 {pieces}，oversized {oversized}），网格文件 {meshes} 个，未封闭切块 {manifest['openPieces']}"
+    line = f"固化完成：物件 {len(objects)} 个（地形切块 {terrain}，结构 {len(objects) - terrain}），网格文件 {meshes} 个，未封闭切块 {manifest['openPieces']}"
     failed = manifest["failed"]
     if not failed:
         return line

@@ -39,6 +39,9 @@ RENDER_DIR = "renders/stage1"
 PAINTOVER_DIR = "renders/stage2"
 SUMMARY_PATH = f"{RENDER_DIR}/summary.json"
 SNAPSHOT_PATH = f"{RENDER_DIR}/scene_snapshot.json"
+PROXY_MESH_PATH = f"{RENDER_DIR}/proxies.glb"
+PROXY_INFO_PATH = f"{RENDER_DIR}/proxies.json"
+PROXY_KIND_NAMES = {"form": "形体", "instance": "群落实例", "terrain": "地形"}
 SNAPSHOT_KEYS = ("navigation", "terrain", "forms", "colonies", "water", "cameras")
 # 机位上的出图路径是出图（或确认 paintover）的结果，不影响画面，比较时忽略。
 CAMERA_OUTPUT_KEYS = ("stage1Render", "stage1ZoneRender", "stage2Paintover")
@@ -867,7 +870,9 @@ class Workbench:
             "lastRun": self._last_run,
             "cameras": self._cameras(data),
             "zoneMap": self._render_url((data.get("navigation") or {}).get("zoneMap"), "zone_map.png") if data else None,
+            "zoneSlices": self._zone_slices(data),
             "renderInfo": self._render_info(data),
+            "proxies": self._proxies(data),
             "navigation": self._navigation(data),
             "boards": self._boards(data, stage, todo, names, paintover_open),
             "assets": self._assets(data, stage, names),
@@ -931,8 +936,15 @@ class Workbench:
             clay = self._render_url(camera.get("stage1Render"), f"{camera['id']}_clay.png")
             zones = self._render_url(camera.get("stage1ZoneRender"), f"{camera['id']}_zones.png")
             paintover = self._url_if_exists(camera.get("stage2Paintover"))
-            cameras.append({"id": camera["id"], "name": camera.get("name") or camera["id"], "fovDeg": camera["fovDeg"], "clay": clay, "zones": zones, "paintover": paintover})
+            cameras.append({"id": camera["id"], "name": camera.get("name") or camera["id"], "fovDeg": camera["fovDeg"], "position": camera["position"], "target": camera["target"], "clay": clay, "zones": zones, "paintover": paintover})
         return cameras
+
+    def _zone_slices(self, data):
+        """分层俯视分区图：文件存在的那些层 [{"zMin", "zMax", "url"}]。"""
+        if not data:
+            return []
+        slices = (data.get("navigation") or {}).get("zoneSlices") or []
+        return [{"zMin": item["zMin"], "zMax": item["zMax"], "url": self._file_url(item["path"])} for item in slices if isinstance(item, dict) and self._exists(item.get("path"))]
 
     def _render_info(self, data):
         summary = _read_json_or_none(self._resolve(SUMMARY_PATH))
@@ -941,6 +953,32 @@ class Workbench:
         snapshot = _read_json_or_none(self._resolve(SNAPSHOT_PATH))
         stale = data is None or not isinstance(snapshot, dict) or _snapshot(snapshot) != _snapshot(data)
         return {"mode": summary.get("mode"), "stale": stale, "counts": summary.get("counts") or {}}
+
+    def _proxies(self, data):
+        """阶段一 3D 视图的数据：出图时导出的代理体网格地址，加每个形体、群落实例的编号、名称、角色、模板与高度。没有导出过时为 None。"""
+        info = _read_json_or_none(self._resolve(PROXY_INFO_PATH))
+        if not data or not isinstance(info, dict) or not self._exists(PROXY_MESH_PATH):
+            return None
+        forms = {form["id"]: (index, form) for index, form in enumerate(data["forms"], 1)}
+        colonies = {colony["id"]: (index, colony) for index, colony in enumerate(data["colonies"], 1)}
+        templates = {template["id"]: template.get("name") or template["id"] for template in data.get("templates", [])}
+        owners = [self._proxy_owner(owner, forms, colonies, templates) for owner in info.get("owners", []) if isinstance(owner, dict) and owner.get("kind") in PROXY_KIND_NAMES]
+        meta = data["meta"]
+        return {"url": self._file_url(PROXY_MESH_PATH), "zones": bool(info.get("zones")), "bounds": meta["bounds"], "characterHeight": meta.get("scale", {}).get("characterHeight"), "spawn": (data.get("navigation") or {}).get("spawn"), "owners": owners}
+
+    def _proxy_owner(self, owner, forms, colonies, templates):
+        kind, box = owner["kind"], owner["aabb"]
+        view = {"id": owner["id"], "kind": kind, "kindName": PROXY_KIND_NAMES[kind], "no": "", "name": owner["id"], "role": None, "template": templates.get(owner.get("template"), owner.get("template")), "expectedHeight": [round(value, 1) for value in owner["expectedHeight"]] if owner.get("expectedHeight") else None, "height": round(box["max"][2] - box["min"][2], 1), "aabb": box, "categories": owner.get("categories") or {}}
+        if kind == "form" and owner["id"] in forms:
+            index, form = forms[owner["id"]]
+            view.update(no=f"F{index}", name=form.get("name") or owner["id"], role=form.get("role"))
+        elif kind == "instance" and owner.get("group") in colonies:
+            index, colony = colonies[owner["group"]]
+            serial = owner["id"].split("#")[-1]
+            view.update(no=f"C{index}·{serial}", name=f"{colony.get('name') or colony['id']} {serial}")
+        elif kind == "terrain":
+            view.update(no="T", name="地形")
+        return view
 
     def _navigation(self, data):
         if not data or "navigation" not in data:

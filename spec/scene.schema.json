@@ -291,11 +291,19 @@
               "id": { "$ref": "#/$defs/id" },
               "kind": { "enum": ["walkable", "blocked"] },
               "region": { "type": "array", "minItems": 3, "items": { "$ref": "#/$defs/vec2" } },
+              "zRange": { "$ref": "#/$defs/vec2", "description": "[zMin, zMax]，只作用于该高度范围内的表面；不写表示全高" },
               "note": { "type": "string" }
             }
           }
         },
-        "zoneMap": { "$ref": "#/$defs/path" }
+        "zoneMap": { "$ref": "#/$defs/path" },
+        "zoneSlices": {
+          "type": "array", "description": "按层高分层的俯视分区图，由 render_stage1.py 写入",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["zMin", "zMax", "path"],
+            "properties": { "zMin": { "type": "number" }, "zMax": { "type": "number" }, "path": { "$ref": "#/$defs/path" } }
+          }
+        }
       }
     },
     "atmosphereDim": {

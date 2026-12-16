@@ -1,4 +1,4 @@
-import { $, esc, ui, busy, store, api, act, applyState, redraw } from "./core.js";
+import { $, esc, ui, busy, store, api, act, applyState, redraw, viewHooks } from "./core.js";
 import { currentMode } from "./nav.js";
 
 // ---- 中栏：机位与俯视 ----
@@ -13,14 +13,50 @@ function frameEmptyHtml(camera) {
   return `<div>还没有出图</div><button data-render${busy.render ? " disabled" : ""}>${busy.render ? "出图中…" : "出图"}</button>`;
 }
 
+function mapText(isMap, slice) {
+  if (!isMap)
+    return null;
+  if (slice)
+    return `正交俯视 · 上方为北 · 只显示高度 ${slice.zMin} ~ ${slice.zMax} 米之间的表面`;
+  return "正交俯视 · 上方为北 · 只显示最上层表面";
+}
+
+const RENDER_MODES = { reach: "可达性", stand: "可站立" };
+
+// 页签行右端的出图铭牌：图按哪种模式出、是否早于场景修改；落地几何视图里不显示。
+function renderPlate() {
+  const info = store.state.renderInfo;
+  const plate = $("staleLine");
+  plate.classList.toggle("hidden", !info || ui.view === "level");
+  if (!info || ui.view === "level")
+    return;
+  $("renderMode").textContent = store.state.navigation ? (RENDER_MODES[info.mode] ?? "") : "仅灰模";
+  $("renderFresh").textContent = info.stale ? "早于场景修改" : "与场景一致";
+  plate.classList.toggle("plate-bad", Boolean(info.stale));
+  const button = plate.querySelector("button");
+  button.classList.toggle("hidden", !(info.stale && store.state.blender.available));
+  button.disabled = busy.render;
+  button.textContent = busy.render ? "出图中…" : "重新出图";
+}
+
 export function renderViewer() {
   const hasNav = Boolean(store.state.navigation);
-  // 关卡视图：已有落地几何，或场景已到落地阶段（可以固化）时开放。
-  const hasLevel = Boolean(store.state.level?.exists) || store.state.scene.stage === "build";
+  const stage = store.state.scene.stage;
+  // 落地几何：已有，或场景已到落地阶段（可以固化）时开放；代理体：落地阶段之前，或导出过时开放。
+  const hasLevel = Boolean(store.state.level?.exists) || stage === "build";
+  const hasProxy = stage !== "build" || Boolean(store.state.proxies);
   const hasPaintover = store.state.cameras.some((camera) => camera.paintover);
+  // "space" 只表示 3D：落地阶段优先看落地几何，其余优先看代理体。
+  function spaceView() {
+    if (stage === "build" && hasLevel)
+      return "level";
+    return hasProxy ? "proxy" : "level";
+  }
+  if (ui.view === "space")
+    ui.view = spaceView();
+  if ((ui.view === "level" && !hasLevel) || (ui.view === "proxy" && !hasProxy))
+    ui.view = spaceView();
   if (ui.view === "map" && !hasNav)
-    ui.view = "cam";
-  if (ui.view === "level" && !hasLevel)
     ui.view = "cam";
   if (!hasNav && ui.layer === "zones")
     ui.layer = "clay";
@@ -30,42 +66,54 @@ export function renderViewer() {
   ui.cam = Math.min(ui.cam, Math.max(0, cameras.length - 1));
   const camera = cameras[ui.cam];
   const isMap = ui.view === "map";
-  const isLevel = ui.view === "level";
+  const is3d = ui.view === "proxy" || ui.view === "level";
   // 对比时灰模在左，右边是选中的分区或 paintover 图层。
   const compareLayer = ui.layer === "paintover" ? "paintover" : "zones";
   const canCompare = !isMap && (compareLayer === "paintover" || hasNav);
   if (!canCompare)
     ui.compare = false;
   const comparing = ui.compare;
-  $("viewSeg").classList.toggle("hidden", !hasNav && !hasLevel);
   $("mapViewBtn").classList.toggle("hidden", !hasNav);
-  $("levelViewBtn").classList.toggle("hidden", !hasLevel);
-  $("layerSeg").classList.toggle("hidden", isLevel || isMap || (!hasNav && !hasPaintover));
+  $("viewSeg").querySelectorAll("button").forEach((button) => button.classList.toggle("on", button.dataset.view === ui.view));
+  $("spaceViewBtn").classList.toggle("on", is3d);
+  // 两种 3D 内容都有时才显示来源切换。
+  document.querySelectorAll(".source-seg").forEach((seg) => {
+    seg.classList.toggle("hidden", !(hasLevel && hasProxy));
+    seg.querySelectorAll("button").forEach((button) => button.classList.toggle("on", button.dataset.view === ui.view));
+  });
+  $("layerSeg").classList.toggle("hidden", is3d || isMap || (!hasNav && !hasPaintover));
   $("layerSeg").querySelector('[data-layer="zones"]').classList.toggle("hidden", !hasNav);
   $("paintoverLayer").classList.toggle("hidden", !hasPaintover);
-  $("compareLabel").classList.toggle("hidden", isLevel || !canCompare);
-  $("filmstrip").classList.toggle("hidden", isLevel || isMap);
-  $("frameWrap").classList.toggle("hidden", isLevel);
-  // 关卡视图的右栏换成区域修改面板（看板打开时右栏归看板，不动）。
+  $("compareLabel").classList.toggle("hidden", is3d || !canCompare);
+  $("filmstrip").classList.toggle("hidden", isMap);
+  $("frameWrap").classList.toggle("hidden", is3d);
+  // 落地几何视图的右栏换成区域修改面板（看板打开时右栏归看板，不动）。
   if (!ui.boardId) {
-    $("navSection").classList.toggle("hidden", isLevel);
-    $("rightTitle").textContent = isLevel ? "区域修改" : "可活动区域";
+    $("navSection").classList.toggle("hidden", ui.view === "level");
+    $("rightTitle").textContent = ui.view === "level" ? "区域修改" : "可活动区域";
   }
+  // 俯视分区可以按高度分层看：多层结构里下层会被上层挡住。
+  const slices = store.state.zoneSlices ?? [];
+  if (ui.slice >= slices.length)
+    ui.slice = -1;
+  const slice = isMap ? slices[ui.slice] : undefined;
+  $("sliceLabel").classList.toggle("hidden", !isMap || !slices.length);
+  $("sliceSelect").innerHTML = `<option value="-1">全高</option>${slices.map((item, index) => `<option value="${index}">${item.zMin} ~ ${item.zMax} 米</option>`).join("")}`;
+  $("sliceSelect").value = String(ui.slice);
   $("frame").classList.toggle("map", isMap);
   $("compare").checked = ui.compare;
-  $("viewSeg").querySelectorAll("button").forEach((button) => button.classList.toggle("on", button.dataset.view === ui.view));
   $("layerSeg").querySelectorAll("button").forEach((button) => button.classList.toggle("on", button.dataset.layer === ui.layer));
   $("layerSeg").querySelector('[data-layer="clay"]').style.opacity = comparing ? ".4" : "1";
   let cameraText = "没有机位";
   if (camera) cameraText = `${camera.name} · 视场 ${camera.fovDeg}°`;
-  // 关卡视图里 camMeta 显示悬停物件，由 level.js 维护。
-  if (!isLevel)
-    $("camMeta").textContent = isMap ? "正交俯视 · 上方为北 · 只显示最上层表面" : cameraText;
+  // 3D 视图里 camMeta 显示悬停物件，由 level.js / proxy.js 维护。
+  if (!is3d)
+    $("camMeta").textContent = mapText(isMap, slice) ?? cameraText;
   const showZones = hasNav && (isMap || ui.layer === "zones" || (comparing && compareLayer === "zones"));
   $("legend").classList.toggle("hidden", !hasNav);
   $("legend").style.visibility = showZones ? "visible" : "hidden";
 
-  let urlA = store.state.zoneMap;
+  let urlA = slice ? slice.url : store.state.zoneMap;
   let urlB = null;
   if (!isMap) urlA = camera ? camera[comparing ? "clay" : ui.layer] : null;
   if (comparing) urlB = camera?.[compareLayer] ?? null;
@@ -80,12 +128,7 @@ export function renderViewer() {
   $("frameEmpty").classList.toggle("hidden", !missing);
   if (missing) $("frameEmptyBody").innerHTML = frameEmptyHtml(camera);
 
-  const stale = Boolean(store.state.renderInfo?.stale);
-  $("staleLine").classList.toggle("hidden", isLevel || !stale);
-  const staleButton = $("staleLine").querySelector("button");
-  staleButton.classList.toggle("hidden", !store.state.blender.available);
-  staleButton.disabled = busy.render;
-  staleButton.textContent = busy.render ? "出图中…" : "重新出图";
+  renderPlate();
 
   $("filmstrip").innerHTML = cameras.map((item, index) => {
     const url = item[ui.layer] ?? item.clay;
@@ -100,6 +143,7 @@ export async function render() {
   ui.justRendered = false;
   renderViewer();
   redraw("nav");
+  redraw("proxy");
   try {
     const body = store.state.navigation ? { mode: currentMode() } : {};
     const next = await api("POST", "/api/render", body);
@@ -110,9 +154,14 @@ export async function render() {
     busy.render = false;
     renderViewer();
     redraw("nav");
+    redraw("proxy");
   }
 }
 
+$("sliceSelect").addEventListener("change", (event) => {
+  ui.slice = Number(event.target.value);
+  renderViewer();
+});
 $("compare").addEventListener("change", (event) => {
   ui.compare = event.target.checked;
   renderViewer();
@@ -140,10 +189,19 @@ document.addEventListener("pointermove", (event) => {
 for (const type of ["pointerup", "pointercancel"]) document.addEventListener(type, () => { dragLine = null; });
 
 export const CLICKS = [
-  ["[data-cam]", (element) => { ui.cam = Number(element.dataset.cam); renderViewer(); }],
+  ["[data-cam]", (element) => {
+    ui.cam = Number(element.dataset.cam);
+    renderViewer();
+    const camera = store.state.cameras[ui.cam];
+    if (ui.view === "proxy")
+      viewHooks.proxy?.(camera);
+    else if (ui.view === "level")
+      viewHooks.level?.(camera);
+  }],
   ["[data-view]", (element) => {
     ui.view = element.dataset.view;
     renderViewer();
+    redraw("proxy");
     redraw("level");
   }],
   ["[data-layer]", (element) => {

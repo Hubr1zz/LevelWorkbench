@@ -3,6 +3,7 @@
 blender -b --factory-startup --python tools/render_stage1.py -- <scene.json> [--out <目录>] [--width 1920] [--mode reach|stand] [--update-scene] [--json <summary.json>]
 
 各机位输出灰模图 <cameraId>_clay.png；有 navigation 时另出分区图 <cameraId>_zones.png 和正交俯视分区图 zone_map.png。
+另导出工作台 3D 视图用的代理体网格 proxies.glb 与说明 proxies.json（不计入摘要的 outputs）。
 """
 import argparse
 import json
@@ -18,7 +19,7 @@ from mathutils import Matrix, Vector  # noqa: E402
 
 from artpipeline import navigation  # noqa: E402
 from artpipeline.model import load_scene  # noqa: E402
-from blender_build import SceneBuild, link_object, primitive_bmesh  # noqa: E402
+from blender_build import SceneBuild, link_object, mesh_object, primitive_bmesh  # noqa: E402
 
 DEFAULT_WIDTH = 1920
 SAMPLES = 16
@@ -33,6 +34,10 @@ VOID_FALL_DEPTH = 50.0
 # (间距, 线宽, 压暗比例, 开始淡出距离, 完全淡出距离)
 GRID_LEVELS = ((1.0, 0.03, 0.10, 40.0, 80.0), (10.0, 0.15, 0.25, 400.0, 800.0))
 GRID_NORMAL_LIMIT = 0.9
+PROXY_MESH = "proxies.glb"
+PROXY_INFO = "proxies.json"
+PROXY_TERRAIN_MAX_CELLS = 256  # 3D 视图里地形每边最多的格数；分析与出图仍用原精度
+ZONE_PREFIX = "zone_"
 
 
 # ---- 材质 ----
@@ -125,7 +130,7 @@ class _Palette:
     def __init__(self):
         grid = _grid_group()
         self.clay = [_material("clay", CLAY_COLOR, grid)] * len(SLOTS)
-        self.zones = [_material(f"zone_{category}", ZONE_COLORS[category], grid) for category in SLOTS]
+        self.zones = [_material(f"{ZONE_PREFIX}{category}", ZONE_COLORS[category], grid) for category in SLOTS]
         self.meshes = []
 
     def register(self, obj):
@@ -159,15 +164,114 @@ def _terrain_categories(terrain, result):
     return categories
 
 
-def _paint(build, result):
+def _owner_categories(build, result):
+    """每个 owner 各面的类别：{owner_id: [类别]}，含地形。"""
     poly_categories = result.poly_categories()
+    categories = {}
     for owner in build.owners.values():
         if owner.nav_offset is None:
-            _paint_owner(owner, [owner.nav] * len(owner.polys))
+            categories[owner.id] = [owner.nav] * len(owner.polys)
             continue
-        _paint_owner(owner, [poly_categories.get(owner.nav_offset + index, navigation.BLOCKED) for index in range(len(owner.polys))])
+        categories[owner.id] = [poly_categories.get(owner.nav_offset + index, navigation.BLOCKED) for index in range(len(owner.polys))]
     if build.terrain is not None:
-        _paint_owner(build.terrain, _terrain_categories(build.terrain, result))
+        categories[build.terrain.id] = _terrain_categories(build.terrain, result)
+    return categories
+
+
+def _paint(build, categories):
+    for owner in build.all_owners():
+        _paint_owner(owner, categories[owner.id])
+
+
+# ---- 3D 视图用的导出 ----
+def _expected_heights(scene):
+    """{owner_id: (模板 ID 或 None, 预期世界高度 [min, max] 或 None)}：形体取自身的 expectedHeight，否则取模板的乘以缩放。"""
+    templates = scene.index("templates")
+    result = {}
+    for form in scene.data["forms"]:
+        template = templates.get(form.get("template"))
+        expected = form.get("expectedHeight")
+        if expected is None and template and "expectedHeight" in template:
+            scale = form.get("transform", {}).get("scale", 1)
+            scale_z = scale if isinstance(scale, (int, float)) else scale[2]
+            expected = [value * scale_z for value in template["expectedHeight"]]
+        result[form["id"]] = (form.get("template"), expected)
+    for colony in scene.data["colonies"]:
+        for instance in scene.instances(colony):
+            template = templates.get(instance["templateId"])
+            expected = [value * instance["scale"] for value in template["expectedHeight"]] if template and "expectedHeight" in template else None
+            result[instance["id"]] = (instance["templateId"], expected)
+    return result
+
+
+def _owner_kind(owner):
+    if owner.id == navigation.TERRAIN:
+        return "terrain"
+    return "instance" if owner.group != owner.id else "form"
+
+
+def _coarse_terrain(terrain, categories, materials):
+    """3D 视图用的降采样地形：每边不超过 PROXY_TERRAIN_MAX_CELLS 格，顶点取原网格上的点，粗格的类别取它盖住的原面里最多的一类。
+    原网格不超限时返回 None。地形网格的顶点与面都按行排列（见 blender_build 的两个 *_grid）。"""
+    columns = max(terrain.polys[0]) - 1
+    rows = len(terrain.verts) // columns
+    step = math.ceil(max(columns - 1, rows - 1) / PROXY_TERRAIN_MAX_CELLS)
+    if step <= 1:
+        return None
+    picks_i = list(range(0, columns - 1, step)) + [columns - 1]
+    picks_j = list(range(0, rows - 1, step)) + [rows - 1]
+    verts = [terrain.verts[j * columns + i] for j in picks_j for i in picks_i]
+    width = len(picks_i)
+    corners = [(index % columns, index // columns) for index in terrain.polys[0]]  # 沿用原网格的绕行方向，法线才朝上
+    polys = [tuple((j + dj) * width + i + di for di, dj in corners) for j in range(len(picks_j) - 1) for i in range(width - 1)]
+    obj = mesh_object(f"{terrain.id}_coarse", verts, polys)
+    for material in materials:
+        obj.data.materials.append(material)
+    if categories is None:
+        return obj
+    slots = []
+    for j in range(len(picks_j) - 1):
+        for i in range(width - 1):
+            counts = {}
+            for fine_j in range(picks_j[j], picks_j[j + 1]):
+                for category in categories[fine_j * (columns - 1) + picks_i[i]:fine_j * (columns - 1) + picks_i[i + 1]]:
+                    counts[category] = counts.get(category, 0) + 1
+            slots.append(SLOT_INDEX[max(counts, key=counts.get)])
+    obj.data.polygons.foreach_set("material_index", slots)
+    return obj
+
+
+def _export_proxies(scene, build, categories, out_dir, palette):
+    """全部代理体、地形与标记物导出为一个 GLB（世界坐标、Y 向上）：每个物体带自定义属性 owner，面按材质分组，材质名为 zone_<类别>。
+    同目录的 proxies.json 记录每个 owner 的归属、包围盒、各类别面数与预期高度。"""
+    expected = _expected_heights(scene)
+    owners = []
+    for owner in build.all_owners():
+        if owner.box is None:
+            continue
+        for obj, _, _ in owner.pieces:
+            obj["owner"] = owner.id
+        counts = {}
+        for category in (categories or {}).get(owner.id, []):
+            counts[category] = counts.get(category, 0) + 1
+        template, height = expected.get(owner.id, (None, None))
+        box = {"min": [round(value, 3) for value in owner.box[0]], "max": [round(value, 3) for value in owner.box[1]]}
+        owners.append({"id": owner.id, "group": owner.group, "kind": _owner_kind(owner), "nav": owner.nav, "template": template, "expectedHeight": height, "aabb": box, "categories": counts})
+    coarse = None
+    hidden = set()
+    if build.terrain is not None:
+        coarse = _coarse_terrain(build.terrain, (categories or {}).get(build.terrain.id), palette.zones if categories is not None else palette.clay)
+    if coarse is not None:
+        coarse["owner"] = build.terrain.id
+        hidden = {obj for obj, _, _ in build.terrain.pieces}
+    bpy.context.view_layer.update()
+    for obj in bpy.data.objects:
+        obj.select_set(obj.type == "MESH" and obj not in hidden)
+    bpy.ops.export_scene.gltf(filepath=os.path.join(out_dir, PROXY_MESH), export_format="GLB", use_selection=True, export_yup=True, export_materials="EXPORT", export_apply=False, export_texcoords=False, export_extras=True)
+    with open(os.path.join(out_dir, PROXY_INFO), "w", encoding="utf-8") as handle:
+        json.dump({"zones": categories is not None, "owners": owners}, handle, ensure_ascii=False)
+    if coarse is not None:
+        bpy.data.meshes.remove(coarse.data)
 
 
 # ---- 标记物 ----
@@ -272,6 +376,23 @@ def _top_view(bounds, width):
     return obj, max(1, round(width * extent_y / extent_x))
 
 
+def _slice_view(camera, z_min, z_max):
+    """把俯视相机收到一层：只画 z_min ~ z_max 之间的表面。"""
+    camera.location.z = z_max
+    camera.data.clip_start = 0.01
+    camera.data.clip_end = z_max - z_min
+
+
+def _slice_grid(scene):
+    """分层的起点与层高：已有落地几何时取它的格子，否则取场景包围盒底面与默认层高。"""
+    level_path = scene.resolve("level/level.json")
+    if not os.path.isfile(level_path):
+        return scene.data["meta"]["bounds"]["min"][2], navigation.SLICE_HEIGHT
+    with open(level_path, encoding="utf-8") as handle:
+        grid = json.load(handle)["grid"]
+    return grid["origin"][2], grid["cellSize"][2]
+
+
 # ---- 主流程 ----
 def _arguments():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
@@ -288,7 +409,7 @@ def _arguments():
 def _relative(scene, path): return os.path.relpath(path, scene.dir).replace("\\", "/")
 
 
-def _update_scene(scene, outputs):
+def _update_scene(scene, outputs, slices):
     data = scene.data
     for camera in data["cameras"]:
         camera["stage1Render"] = _relative(scene, outputs[f"{camera['id']}_clay"])
@@ -296,6 +417,9 @@ def _update_scene(scene, outputs):
             camera["stage1ZoneRender"] = _relative(scene, outputs[f"{camera['id']}_zones"])
     if "zone_map" in outputs:
         data["navigation"]["zoneMap"] = _relative(scene, outputs["zone_map"])
+        data["navigation"].pop("zoneSlices", None)
+        if slices:
+            data["navigation"]["zoneSlices"] = [{"zMin": z_min, "zMax": z_max, "path": _relative(scene, path)} for z_min, z_max, path in slices]
     with open(scene.path, "w", encoding="utf-8") as handle:
         json.dump(data, handle, ensure_ascii=False, indent=2)
         handle.write("\n")
@@ -322,17 +446,20 @@ def main():
             palette.register(obj)
     _add_falls(scene, palette)
     _add_spawn(scene, palette)
-    result = None
+    result, categories = None, None
     if nav_data is None:
         print("没有 navigation：只出灰模图，跳过分区图与俯视分区图")
     else:
         result = navigation.analyze(scene, build.caster(), build.owner_info(), mode)
-        _paint(build, result)
+        categories = _owner_categories(build, result)
+        _paint(build, categories)
+    palette.apply(palette.zones)
+    _export_proxies(scene, build, categories, out_dir, palette)
     sun = _setup_render(args.width)
     bounds = scene.data["meta"]["bounds"]
     height = max(1, round(args.width / scene.aspect))
     cameras = [(camera["id"], _perspective(camera, bounds)) for camera in scene.data["cameras"]]
-    outputs = {}
+    outputs, slices = {}, []
     passes = [("clay", palette.clay)] + ([("zones", palette.zones)] if result is not None else [])
     for suffix, materials in passes:
         palette.apply(materials)
@@ -346,8 +473,16 @@ def main():
         path = os.path.join(out_dir, "zone_map.png")
         _render(top_camera, top_height, path)
         outputs["zone_map"] = path
+        layers = result.slices(*_slice_grid(scene))
+        if len(layers) > 1:  # 只有一层时分层图与全高俯视图相同，不出
+            for layer, z_min, z_max in layers:
+                _slice_view(top_camera, z_min, z_max)
+                path = os.path.join(out_dir, f"zone_map_{layer}.png")
+                _render(top_camera, top_height, path)
+                outputs[f"zone_map_{layer}"] = path
+                slices.append((z_min, z_max, path))
     if args.update_scene:
-        _update_scene(scene, outputs)
+        _update_scene(scene, outputs, slices)
     summary = {"mode": None, "counts": {}, "spawn_ok": None, "walkable_checks": [], "outputs": list(outputs.values())}
     if result is not None:
         checks = [{"id": target, "standable": standable, "reached": reached} for target, (standable, reached) in navigation.walkable_tallies(scene, result)]

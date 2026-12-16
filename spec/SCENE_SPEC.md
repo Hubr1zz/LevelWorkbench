@@ -197,8 +197,9 @@ v1 相对 v0 的变化：以 `navigation`（可活动区域自动判定）取代
 | `character.jumpHeight` | 否 | 跳跃能抬升的最大高度；缺省等于 `stepHeight` |
 | `spawn` | 否 | 出生点 `[x,y,z]`。给出时按“可达性”判定，不给时只判定“可站立” |
 | `cellSize` | 否 | 判定网格边长，默认 `1.0` 米 |
-| `zones` | 否 | `[{ "id", "kind": "walkable" / "blocked", "region": [[x,y], ...], "note?" }]`，平面多边形内所有表面生效 |
-| `zoneMap` | 否 | 俯视分区图路径 |
+| `zones` | 否 | `[{ "id", "kind": "walkable" / "blocked", "region": [[x,y], ...], "zRange?": [zMin, zMax], "note?" }]`，平面多边形内的表面生效；写了 `zRange` 时只作用于该高度范围内的表面（多层结构用），不写表示全高 |
+| `zoneMap` | 否 | 俯视分区图路径（全高，只看得到最上层表面） |
+| `zoneSlices` | 否 | `[{ "zMin", "zMax", "path" }]`，按层高分层的俯视分区图，每层只画该高度范围内的表面。由 `render_stage1.py --update-scene` 写入，不手写；不参与门槛 |
 
 角色身高取 `meta.scale.characterHeight`。角色参数随时可调，调整后重新判定即可。
 
@@ -237,7 +238,7 @@ v1 相对 v0 的变化：以 `navigation`（可活动区域自动判定）取代
 
 面的着色取命中它的候选中优先级最高的类别：可行走 > 可站但到不了 > 水体 > 阻挡。地形（`plane` / `heightfield`）按判定网格逐格着色。分区图叠加世界坐标网格线（1 米细线、10 米粗线，细线随相机距离淡出），保证画面可读出尺度。出生点画成一个高 `characterHeight` 的胶囊体，兼作人物比例尺；灰模图里同样放置，取灰色。有 `spawn` 时，视图可在可达性与可站立两种模式间切换；没有 `spawn` 时只有可站立模式。
 
-**阶段一渲染**（`tools/render_stage1.py`）：灰模图与分区图使用同一套中性光（一盏固定方向的平行光加均匀环境光，无雾），色彩管理用 Standard，保证分区色与上表一致；分区图关闭投影，避免阴影压暗后与其他分区色混淆。默认输出到场景目录下 `renders/stage1/`：`<cameraId>_clay.png`、`<cameraId>_zones.png`、`zone_map.png`（正交俯视，覆盖 `bounds` 平面范围）。
+**阶段一渲染**（`tools/render_stage1.py`）：灰模图与分区图使用同一套中性光（一盏固定方向的平行光加均匀环境光，无雾），色彩管理用 Standard，保证分区色与上表一致；分区图关闭投影，避免阴影压暗后与其他分区色混淆。默认输出到场景目录下 `renders/stage1/`：`<cameraId>_clay.png`、`<cameraId>_zones.png`、`zone_map.png`（正交俯视，覆盖 `bounds` 平面范围）。含可站立表面的高度层多于一层时，另出分层俯视分区图 `zone_map_<层序号>.png`：层高取落地几何的格高（没有 `level/` 时为 16 米，自场景包围盒底面起算），只出含可站立表面的层。同一次出图还导出工作台 3D 视图用的 `proxies.glb`（全部代理体、地形与出生点、瀑布标记，世界坐标；每个物体带所属形体或实例的 ID，面按分区类别分组；地形每边超过 256 格时降采样到 256 格以内，粗格的类别取它盖住的原面里最多的一类，分析与出图仍用原精度）与 `proxies.json`（每个形体、实例的包围盒、各类别面数、模板与预期高度）；它们不写回场景 JSON，与图共用同一份过期判定。
 
 ### 3.10 `atmosphere`（`stage2` 的输入）
 
@@ -387,6 +388,7 @@ v1 相对 v0 的变化：以 `navigation`（可活动区域自动判定）取代
 | `camera.subject-out-of-frame` | E | 主体包围盒的中心和 8 个角都不在视锥内 |
 | `camera.inside-part` | W | 机位落在某个部件的包围盒内 |
 | `nav.missing` | E | `purpose: "playable"` 但没有 `navigation` |
+| `nav.zone-range` | E | 分区 `zRange` 的下限不小于上限 |
 | `board.invalid` | E | 看板不符合 `board.schema.json`，或 `id` 与目录名不符，或 `target` / `baseCameras` 用法不符合 4 节 |
 | `board.unregistered` | E | 看板 `confirmed` 的 `refId` 不在场景 `refs` 中，或该参考的 `path` 与之不同 |
 | `review.open` | W | 有未关闭的批注 |

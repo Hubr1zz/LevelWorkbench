@@ -1,29 +1,30 @@
 // 关卡视图：中栏的 3D 视口（level-view.js，进入时才动态加载 three.js）加右栏的“区域修改”面板。
-// 选区模式：框选或点选一片区域 → 预览可改 / 锁定 → 写一句描述交给 agent。打开某个修改后：看进度、处理解锁申请、对比前后与告警，决定接受或丢弃。
-import { $, esc, api, act, setHtml, store, applyState, createPoller } from "./core.js";
+// 选区模式：快速选取一批模型（拖选框选中接触的模型，再点选增减）→ 预览可改 / 上下文 → 写一句描述交给 agent。打开某个修改后：看进度、处理扩选申请、对比前后与告警，决定接受或丢弃。
+import { $, esc, api, act, setHtml, store, applyState, createPoller, viewHooks } from "./core.js";
 
 const PREVIEW_MS = 100;
 const TICK_MS = 1000;
 const MAX_LAYERS = 64;
 const AXIS_INDEX = { x: 0, y: 1, z: 2 };
 const NO_CHANGES = [];
-const STATUS = { draft: ["已取出", "info"], running: ["修改中", "info"], "needs-unlock": ["等待解锁", "warn"], review: ["待确认", "warn"], accepted: ["已接受", "ok"], rejected: ["已丢弃", ""], failed: ["失败", "danger"], undone: ["已撤销", ""] };
+const STATUS = { draft: ["已取出", "info"], running: ["修改中", "info"], "needs-unlock": ["申请扩选", "warn"], review: ["待确认", "warn"], accepted: ["已接受", "ok"], rejected: ["已丢弃", ""], failed: ["失败", "danger"], undone: ["已撤销", ""] };
 const PHASES = { export: "导出区域包", agent: "agent 修改中", merge: "合并校验", geometry: "几何检查", render: "出对比图" };
 const PENDING = ["draft", "running", "needs-unlock"];
 const TOOL_MISSING = { agent: "未找到 Codex：用 --codex 或环境变量 ARTPIPELINE_CODEX 指定后重启工作台", blender: "未找到 Blender：设置 ARTPIPELINE_BLENDER 后重启工作台" };
-const HINTS = { browse: "左键拖动旋转 · 右键拖动平移 · 滚轮缩放 · 双击表面设为中心", boxEmpty: "点一处表面放置选区", boxReady: "拖方块调大小 · 拖箭头移动", pick: "点一个物件作为修改对象", cell: "点物件选它所在的格子，再点一次取消", walk: "WASD 移动 · 拖动转向 · 点表面站过去 · Esc 退出" };
-const LEGEND = { editable: ["--level-editable", "可改"], locked: ["--level-locked", "锁定"], rest: ["--level-rest", "不受影响"], changed: ["--level-changed", "本次改动"], warning: ["--danger", "告警位置"], unlock: ["--warn", "申请解锁"], cellCoarse: ["--level-rest", "未生成"], cellGenerated: ["--ok", "已生成"], cellActive: ["--accent", "进行中"], cellSelected: ["--text-1", "已选"] };
+const HINTS = { browse: "左键拖动旋转 · 右键拖动平移 · 滚轮缩放 · 双击表面设为中心", selectEmpty: "点物件选中它 · Shift+点表面放置选框", selectBox: "拖方块调大小 · 拖箭头移动 · 点物件加选或去掉 · Esc 清除", selectPicked: "点物件加选或去掉 · Shift+点表面放置选框 · Esc 清除", cell: "点地形选它所在的格子，再点一次取消", walk: "WASD 移动 · 拖动转向 · 点表面站过去 · Esc 退出" };
+const LEGEND = { editable: ["--level-editable", "可改"], context: ["--level-context", "上下文"], rest: ["--level-rest", "不受影响"], changed: ["--level-changed", "本次改动"], warning: ["--danger", "告警位置"], unlock: ["--warn", "申请加入选取"], cellCoarse: ["--level-rest", "未生成"], cellGenerated: ["--ok", "已生成"], cellActive: ["--accent", "进行中"], cellSelected: ["--text-1", "已选"] };
 const CELL_LEGEND = ["cellCoarse", "cellGenerated", "cellActive", "cellSelected"];
 // 分块生成
 const CELL_ASK = { title: "补充要求（可不填）", placeholder: "对这批生成的额外要求，例如：杯缘做得更薄、更不规则" };
-const CELL_INTRO = "把粗层逐格替换成正式模型，每格运行一次 agent。在视口里点物件来选它所在的格子，可以选多格。";
-const CELL_OVERSIZED = "超大物件不属于格子：用「点选」单独生成";
+const CELL_INTRO = "把粗层逐格替换成正式模型，每格运行一次 agent。在视口里点地形来选它所在的格子，可以选多格。结构物件不分格，按状态画出线框，在「选取」里选中单个结构生成。";
+const CELL_STRUCTURE = "结构物件不属于格子：用「选取」选中它单独生成";
+const STRUCTURE_STATUS = { coarse: ["未生成", ""], generated: ["已生成", "ok"], active: ["进行中", "info"] };
 const HINT_NOTE_MS = 3000;
 const CONFIRM_OVER = 4;
 const PARALLEL_OPTIONS = [1, 2, 3];
 const DONE_STATES = ["accepted", "rejected", "skipped"];
-const ITEM_STATUS = { pending: ["排队中", ""], blocked: ["等相邻格确认", "warn"], running: ["生成中", "info"], review: ["待确认", "warn"], accepted: ["已接受", "ok"], rejected: ["已丢弃", ""], failed: ["失败", "danger"], skipped: ["已跳过", ""] };
-const BATCH_NOTES = { stopping: "正在停止：运行中的格子结束后不再开始新的。", waiting: "剩下的格子和待确认的格子相邻，确认后会继续。" };
+const ITEM_STATUS = { pending: ["排队中", ""], blocked: ["等相邻范围确认", "warn"], running: ["生成中", "info"], review: ["待确认", "warn"], accepted: ["已接受", "ok"], rejected: ["已丢弃", ""], failed: ["失败", "danger"], skipped: ["已跳过", ""] };
+const BATCH_NOTES = { stopping: "正在停止：运行中的条目结束后不再开始新的。", waiting: "剩下的条目和待确认的修改范围相邻，确认后会继续。" };
 
 let level = null;          // GET /api/level 的结果
 let levelError = "";       // 读取 /api/level 失败
@@ -36,7 +37,7 @@ let progress = { done: 0, total: 0, failed: 0 };
 let tool = "browse";
 let nav = "orbit";
 let layerIndex = -1;
-let selection = null;      // {mode: "box" | "pick", box, picked}
+let selection = null;      // {box, selected}：box 为放置的选框（可为 null）；selected 为点选后的物件 ID 列表，null 表示按选框选取（以预览结果为准）
 let preview = null;        // 最后一次采用的 /api/level/preview 结果
 let previewError = "";
 let previewSeq = 0;
@@ -45,7 +46,7 @@ let edit = null;           // 打开的修改（EditDetail）
 let side = "after";
 let tint = true;
 let hoverText = "";
-let unchecked = new Set(); // 解锁申请里取消勾选的物件
+let unchecked = new Set(); // 扩选申请里取消勾选的物件
 let elapsedTimer = null;
 let logLength = 0;
 let returnTool = "browse"; // 关闭修改后回到的工具：从「格子」打开的回到格子，便于逐格审阅
@@ -68,32 +69,26 @@ const CALLBACKS = {
     renderEmpty();
     renderHint();
   },
+  // 拖选框：选中集合回到“与选框接触的模型”，之前的点选增减作废。
   onBoxChange(box, final) {
     if (edit)
       return;
-    selection = { mode: "box", box };
+    selection = { box, selected: null };
     renderPanel();
     renderHint();
     renderLegend();
     requestPreview(final);
   },
-  onPick(id) {
-    if (edit)
-      return;
-    selection = { mode: "pick", picked: id, box: null };
-    preview = null;
-    previewError = "";
-    syncView();
-    renderPanel();
-    renderLegend();
-    requestPreview(true);
+  onSelect(id) {
+    if (!edit)
+      toggleSelected(id);
   },
   onCell(id) {
     if (edit || !cellsOf().length)
       return;
     const cell = cellsOf().find((entry) => (entry.objects ?? []).includes(id));
     if (!cell) {
-      showHintNote(CELL_OVERSIZED);
+      showHintNote(CELL_STRUCTURE);
       return;
     }
     const key = cellKey(cell.cell);
@@ -152,12 +147,19 @@ function objectById(id) {
 
 function objectName(id) { return objectById(id)?.name ?? id ?? ""; }
 
-function modeSummary(mode, box, picked) {
-  if (mode === "pick")
-    return `点选 · ${objectName(picked)}`;
+function selectionSummary(box, selected) {
+  const parts = [`选取 ${selected?.length ?? 0} 个模型`];
   if (box?.min && box?.max)
-    return `框选 · ${dims(box)}`;
-  return "框选";
+    parts.push(`选框 ${dims(box)}`);
+  return parts.join(" · ");
+}
+
+// 多个盒子的外接盒；没有时为 null。
+function unionBox(boxes) {
+  const valid = boxes.filter((box) => box?.min && box?.max);
+  if (!valid.length)
+    return null;
+  return { min: [0, 1, 2].map((axis) => Math.min(...valid.map((box) => box.min[axis]))), max: [0, 1, 2].map((axis) => Math.max(...valid.map((box) => box.max[axis]))) };
 }
 
 function statusChip(status) {
@@ -197,16 +199,7 @@ function chosenCells() { return cellsOf().filter((cell) => selectedCells.has(cel
 
 function generatableCells() { return chosenCells().filter((cell) => cell.status !== "active"); }
 
-function cellCounts() {
-  const counts = { coarse: 0, generated: 0, active: 0 };
-  for (const cell of cellsOf()) {
-    if (cell.status in counts)
-      counts[cell.status] += 1;
-    else
-      counts.coarse += 1;
-  }
-  return counts;
-}
+function cellCounts() { return statusCounts(cellsOf()); }
 
 // 关卡刷新后丢掉已不存在的格子。
 function pruneCells() {
@@ -224,22 +217,56 @@ function cellIdentities() {
   return Object.fromEntries(ids.map((id) => [id, "editable"]));
 }
 
+// ---- 结构（不分格的物件，只列来源为形体的）----
+function structuresOf() { return level?.structures ?? []; }
+
+function structureEntry(id) { return structuresOf().find((entry) => entry.id === id) ?? null; }
+
+function statusCounts(entries) {
+  const counts = { coarse: 0, generated: 0, active: 0 };
+  for (const entry of entries) {
+    if (entry.status in counts)
+      counts[entry.status] += 1;
+    else
+      counts.coarse += 1;
+  }
+  return counts;
+}
+
+function structureChip(status) {
+  const [text, kind] = STRUCTURE_STATUS[status] ?? STRUCTURE_STATUS.coarse;
+  return `<span class="chip ${kind}">${esc(text)}</span>`;
+}
+
+// 结构线框与格子线框同一套状态色，格子工具下一起画出。
+function structureFrames() { return structuresOf().map((entry) => ({ cell: null, box: aabbOf(entry.id), status: entry.status })).filter((entry) => entry.box); }
+
 function isGenerate(record) { return (record?.kind ?? "edit") === "generate"; }
 
-// 点选生成的修改：详情里有 picked；记录行里没有时从批次条目里找。
-function generatePicked(record) {
-  if (record.picked)
-    return record.picked;
-  return (level?.batch?.items ?? []).find((item) => item.editId === record.id)?.pick ?? null;
+// 修改选中的物件：记录里有 selected 用它，否则按身份里的可改物件推出。
+function editSelected(record) {
+  if (Array.isArray(record?.selected))
+    return record.selected;
+  if (!record?.identities)
+    return null;
+  return Object.keys(record.identities).filter((id) => record.identities[id] === "editable");
+}
+
+// 结构生成的对象：记录里的 selected；没有时从批次条目里找。
+function generateStructureOf(record) {
+  const selected = editSelected(record);
+  if (selected?.length)
+    return selected[0];
+  return (level?.batch?.items ?? []).find((item) => item.editId === record.id)?.structure ?? null;
 }
 
 function generateLabel(record) {
   if (Array.isArray(record.cell))
     return `生成 · ${cellLabel(record.cell)}`;
-  const picked = generatePicked(record);
-  if (!picked)
+  const structure = generateStructureOf(record);
+  if (!structure)
     return "生成";
-  return `生成 · ${objectName(picked)}`;
+  return `生成 · ${objectName(structure)}`;
 }
 
 function generateReady() { return Boolean(level?.tools?.agent && level?.tools?.blender && !level?.batch?.running); }
@@ -343,7 +370,7 @@ function applyResult(result) {
     const opening = result.edit.id !== edit?.id;
     setEdit(result.edit, opening);
     if (opening)
-      view?.focusBox(edit.box);
+      view?.focusBox(editFocusBox(edit));
   }
   syncView();
   renderAll();
@@ -351,11 +378,47 @@ function applyResult(result) {
 }
 
 // ---- 选区与预览 ----
+// 请求体：{box, selected?}；selected 为 null 时不发，由服务端按选框选取。
 function selectionBody() {
-  if (selection.mode === "pick")
-    return { mode: "pick", picked: selection.picked };
-  return { mode: "box", box: selection.box };
+  const body = { box: selection.box ?? null };
+  if (selection.selected)
+    body.selected = selection.selected;
+  return body;
 }
+
+function selectedIds() { return selection?.selected ?? preview?.selected ?? []; }
+
+// 当前选取恰好是一个结构物件时返回它（可单独生成）。
+function selectedStructure() {
+  const ids = selectedIds();
+  if (ids.length !== 1)
+    return null;
+  const object = objectById(ids[0]);
+  if (!object || (object.layer ?? "structure") !== "structure")
+    return null;
+  return object;
+}
+
+// 点选增减：先在本地改身份让视口立即响应，再按 {box, selected} 重新预览。选中为空且没有选框时等于清除选取。
+function toggleSelected(id) {
+  const current = selectedIds();
+  const adding = !current.includes(id);
+  const next = adding ? [...current, id] : current.filter((item) => item !== id);
+  const box = selection?.box ?? null;
+  if (!next.length && !box) {
+    clearSelection();
+    return;
+  }
+  selection = { box, selected: next };
+  preview = { ...(preview ?? {}), identities: { ...(preview?.identities ?? {}), [id]: adding ? "editable" : "context" } };
+  syncView();
+  renderPanel();
+  renderHint();
+  renderLegend();
+  requestPreview(true);
+}
+
+function editFocusBox(record) { return record.box ?? unionBox((editSelected(record) ?? []).map(aabbOf)); }
 
 // 拖动中节流到约 100ms 一次，只采用最后一次请求的结果；松手必发一次。
 function requestPreview(final) {
@@ -388,11 +451,8 @@ async function sendPreview() {
     return;
   preview = result;
   previewError = result?.error ?? message;
-  if (selection.mode === "pick" && result?.box) {
-    selection.box = result.box;
-    view?.setBox(result.box, { editable: false });
-  }
-  view?.setIdentities(preview?.identities ?? null);
+  if (view)
+    syncSelectionView();
   renderPanel();
   renderLegend();
 }
@@ -406,8 +466,15 @@ function dropSelection() {
   previewTimer = null;
 }
 
+// Esc 或「清除选取」：去掉选取，全部物件恢复不透明。
+function clearSelection() {
+  dropSelection();
+  syncView();
+  renderAll();
+}
+
 function applyRangeInput() {
-  if (selection?.mode !== "box" || !selection.box)
+  if (!selection?.box)
     return;
   const next = { min: [...selection.box.min], max: [...selection.box.max] };
   for (const input of document.querySelectorAll("[data-level-range]")) {
@@ -417,7 +484,7 @@ function applyRangeInput() {
       return;
     next[end][Number(axis)] = value;
   }
-  selection.box = next;
+  selection = { box: next, selected: null };
   view?.setBox(next, { editable: true });
   renderPanel();
   requestPreview(true);
@@ -428,21 +495,31 @@ function syncView() {
   if (!view)
     return;
   const cellMode = tool === "cell" && !edit;
-  view.setCells(cellMode ? cellsOf() : null, [...selectedCells]);
+  view.setCells(cellMode ? [...cellsOf(), ...structureFrames()] : null, [...selectedCells]);
   if (edit) {
     syncEditView();
     return;
   }
   view.setChanges(null);
   view.setMarks(null);
-  view.setPicked(selection?.mode === "pick" ? selection.picked : null);
-  view.setBox(selection?.box ?? null, { editable: selection?.mode === "box" });
-  view.setIdentities(cellMode ? cellIdentities() : preview?.identities ?? null);
+  view.setBox(selection?.box ?? null, { editable: true });
+  if (cellMode) {
+    view.setAllowed(null);
+    view.setIdentities(cellIdentities());
+    return;
+  }
+  syncSelectionView();
+}
+
+// 快速选取：选中的正常显示，其余半透明；画出允许范围。还没有预览结果时不虚化。
+function syncSelectionView() {
+  view.setAllowed(selection ? preview?.allowed ?? null : null);
+  view.setIdentities(selection ? preview?.identities ?? null : null, { fade: true });
 }
 
 function syncEditView() {
-  view.setPicked(edit.mode === "pick" ? edit.picked : null);
   view.setBox(edit.box ?? null, { editable: false });
+  view.setAllowed(null);
   view.setIdentities(PENDING.includes(edit.status) ? edit.identities ?? null : null);
   if (edit.comparable)
     view.setChanges(edit.changes ?? NO_CHANGES, { applied: edit.status === "accepted", side, tint });
@@ -489,7 +566,7 @@ async function startEdit(agent) {
 async function openEdit(id) {
   const detail = await api("GET", `/api/level/edits/${encodeURIComponent(id)}`);
   setEdit(detail, true);
-  view?.focusBox(edit.box);
+  view?.focusBox(editFocusBox(edit));
   syncView();
   renderAll();
   schedulePoll();
@@ -517,16 +594,15 @@ async function runOp(op) {
 
 function unlockIds() { return (edit?.unlockRequests ?? []).map((request) => request.id).filter((id) => !unchecked.has(id)); }
 
-// 用同一选区重试：回到选区模式，工具、选区、描述都取自这个修改。
+// 用同一选区重试：回到选取工具，选框、选中的物件、描述都取自这个修改。
 function retryEdit() {
   const source = edit;
+  const selected = editSelected(source);
   edit = null;
   dropSelection();
-  tool = source.mode === "pick" ? "pick" : "box";
-  if (tool === "pick")
-    selection = { mode: "pick", picked: source.picked, box: source.box ?? null };
-  else if (source.box)
-    selection = { mode: "box", box: source.box };
+  tool = "select";
+  if (source.box || selected?.length)
+    selection = { box: source.box ?? null, selected };
   $("levelPrompt").value = source.prompt ?? "";
   view?.setTool(tool);
   syncView();
@@ -535,10 +611,10 @@ function retryEdit() {
     requestPreview(true);
 }
 
-// 重新生成：回到选区模式；格子生成切到格子工具并只选中该格，点选生成切到点选工具并选中该物件。
+// 重新生成：回到选区模式；格子生成切到格子工具并只选中该格，结构生成切到选取工具并只选中该结构。
 function regenerateEdit() {
   const source = edit;
-  const picked = generatePicked(source);
+  const structure = generateStructureOf(source);
   edit = null;
   dropSelection();
   confirming = null;
@@ -548,9 +624,9 @@ function regenerateEdit() {
     selectedCells.clear();
     selectedCells.add(cellKey(source.cell));
   } else {
-    tool = "pick";
-    if (picked)
-      selection = { mode: "pick", picked, box: source.box ?? null };
+    tool = "select";
+    if (structure)
+      selection = { box: null, selected: [structure] };
   }
   view?.setTool(tool);
   syncView();
@@ -560,7 +636,7 @@ function regenerateEdit() {
 }
 
 // ---- 分块生成 ----
-function generateBody(cells) { return { cells, prompt: $("levelPrompt").value.trim(), autoAccept, parallel }; }
+function generateBody(units) { return { ...units, prompt: $("levelPrompt").value.trim(), autoAccept, parallel }; }
 
 function applyGenerated(result) {
   confirming = null;
@@ -571,7 +647,7 @@ function applyGenerated(result) {
   schedulePoll();
 }
 
-// 「生成全部」与超过 CONFIRM_OVER 格的「生成所选」先在原位要求二次确认。
+// 「生成全部」（未生成的格子与结构）与超过 CONFIRM_OVER 格的「生成所选」先在原位要求二次确认。
 function askGenerate(which) {
   if (which === "all" || generatableCells().length > CONFIRM_OVER) {
     confirming = which;
@@ -581,9 +657,10 @@ function askGenerate(which) {
   return generateCells(which);
 }
 
+// 全部：cells 与 structures 都不指定，服务端取全部未生成的格子与结构；所选：只生成选中的格子。
 async function generateCells(which) {
-  const cells = which === "all" ? null : generatableCells().map((cell) => cell.cell);
-  const result = await api("POST", "/api/level/generate", generateBody(cells));
+  const units = which === "all" ? { cells: null } : { cells: generatableCells().map((cell) => cell.cell), structures: [] };
+  const result = await api("POST", "/api/level/generate", generateBody(units));
   selectedCells.clear();
   applyGenerated(result);
 }
@@ -593,9 +670,12 @@ function cancelGenerate() {
   renderAsk();
 }
 
-// 超大物件按粗层单独生成；成功后切到格子工具看批次进度。
-async function generatePick() {
-  const result = await api("POST", "/api/level/generate", { cells: [], picks: [selection.picked], prompt: $("levelPrompt").value.trim(), autoAccept: false, parallel: 1 });
+// 单独生成选中的结构；成功后切到格子工具看批次进度。
+async function generateStructure() {
+  const structure = selectedStructure();
+  if (!structure)
+    return;
+  const result = await api("POST", "/api/level/generate", { cells: [], structures: [structure.id], prompt: $("levelPrompt").value.trim(), autoAccept: false, parallel: 1 });
   dropSelection();
   tool = "cell";
   view?.setTool(tool);
@@ -614,6 +694,19 @@ function hideBatch() {
   renderPanel();
 }
 
+// 结构列表里点一项：切到选取工具，只选中这个结构并对准它。
+function chooseStructure(id) {
+  dropSelection();
+  confirming = null;
+  tool = "select";
+  selection = { box: null, selected: [id] };
+  view?.setTool(tool);
+  view?.focusBox(aabbOf(id));
+  syncView();
+  renderAll();
+  requestPreview(true);
+}
+
 function clearCells() {
   selectedCells.clear();
   if (confirming === "selected")
@@ -622,11 +715,11 @@ function clearCells() {
   renderPanel();
 }
 
-// 框选 ↔ 点选 ↔ 格子时清掉另一种选区；切到浏览不清选区。打开修改时选别的工具等于返回选区。
+// 切到格子工具时清掉选取；切到浏览不清选取。打开修改时选别的工具等于返回选区。
 function chooseTool(next) {
   if (edit && next !== "browse")
     edit = null;
-  if (selection && next !== "browse" && selection.mode !== next)
+  if (selection && next === "cell")
     dropSelection();
   if (next !== tool)
     confirming = null;
@@ -836,7 +929,7 @@ function renderEmpty() {
 }
 
 function renderToolbar() {
-  $("levelTools").classList.toggle("hidden", !visible || !isReady());
+  for (const id of ["levelTools", "levelToolsLeft", "levelNavBox"]) $(id).classList.toggle("hidden", !visible || !isReady());
   segOn("levelToolSeg", "levelTool", tool);
   segOn("levelNavSeg", "levelNav", nav);
   $("levelClipAxis").value = clip.axis ?? "";
@@ -860,13 +953,21 @@ function hintText() {
     return hintNote;
   if (nav === "walk")
     return HINTS.walk;
-  if (tool === "pick")
-    return HINTS.pick;
   if (tool === "cell")
     return HINTS.cell;
-  if (tool !== "box")
+  if (tool !== "select")
     return HINTS.browse;
-  return selection?.mode === "box" ? HINTS.boxReady : HINTS.boxEmpty;
+  if (!selection)
+    return HINTS.selectEmpty;
+  return selection.box ? HINTS.selectBox : HINTS.selectPicked;
+}
+
+// 画布上方：快速选取时提示选中了多少个模型。
+function renderBanner() {
+  const shown = visible && isReady() && !edit && Boolean(selection);
+  $("levelBanner").classList.toggle("hidden", !shown);
+  if (shown)
+    $("levelBanner").textContent = `你现在快速选取了这些模型（${selectedIds().length} 个）`;
 }
 
 function renderHint() {
@@ -890,7 +991,7 @@ function legendKeys() {
   const keys = [];
   const pending = edit ? PENDING.includes(edit.status) : Boolean(selection);
   if (pending)
-    keys.push("editable", "locked", "rest");
+    keys.push("editable", "context", "rest");
   if (edit?.comparable && tint)
     keys.push("changed");
   if (edit?.comparable && warningPoints().length)
@@ -917,25 +1018,36 @@ function rangeHtml() {
 
 function selectionHtml() {
   if (!selection)
-    return '<div class="meta">用上方的「框选」在视口里点一处表面放置选区，或用「点选」选一个物件。</div>';
-  const summary = modeSummary(selection.mode, selection.box, selection.picked);
+    return '<div class="meta">用上方的「选取」在视口里点物件选中它，或 Shift+点一处表面放置选框：与选框接触的模型都会被选中，之后可以点选增减。</div>';
+  const selected = selectedIds().length;
   const counts = preview?.counts;
-  let chips = "";
-  if (counts) {
-    const locked = counts.locked ? `<span class="chip">锁定 ${esc(counts.locked)}</span>` : "";
-    chips = `<div class="level-chips"><span class="chip ${counts.editable ? "" : "warn"}">可改 ${esc(counts.editable ?? 0)}</span>${locked}</div>`;
-  }
+  let summary = `已选 ${selected} 个`;
+  if (counts)
+    summary += ` · 上下文 ${counts.context ?? 0} 个`;
   const notes = [];
-  if (counts?.locked)
-    notes.push("锁定的物件碰到选区但不完全在内，不会被改。");
-  const oversized = selection.mode === "pick" && objectById(selection.picked)?.oversized;
-  if (oversized)
-    notes.push("超大物件只能这样单独修改。");
-  const range = selection.mode === "box" && selection.box ? rangeHtml() : "";
-  let regenerate = "";
-  if (oversized)
-    regenerate = `<div class="level-actions"><button data-level-gen-pick${generateReady() ? "" : " disabled"}>按粗层重新生成这个物件</button></div>`;
-  return `<div class="level-row"><span class="ellipsis" title="${esc(summary)}">${esc(summary)}</span><button class="link" data-level-clear>清除</button></div>${chips}${notes.map((note) => `<div class="meta">${note}</div>`).join("")}${regenerate}<div class="err">${esc(previewError)}</div>${range}`;
+  if (selection.box)
+    notes.push(`选框 ${dims(selection.box)}`);
+  if (!selected)
+    notes.push("没有选中模型：agent 只能在选框附近新增物件。");
+  if (preview?.allowed)
+    notes.push("虚线框是允许范围：新增和修改后的物件不能超出它。");
+  const range = selection.box ? rangeHtml() : "";
+  return `<div class="level-row"><span class="ellipsis" title="${esc(summary)}">${esc(summary)}</span><button class="link" data-level-clear>清除选取</button></div>${notes.map((note) => `<div class="meta">${esc(note)}</div>`).join("")}${structureGenerateHtml()}<div class="err">${esc(previewError)}</div>${range}`;
+}
+
+// 当前选取恰好是一个结构物件时可以单独生成它。
+function structureGenerateHtml() {
+  const structure = selectedStructure();
+  if (!structure)
+    return "";
+  const status = structureEntry(structure.id)?.status;
+  let note = "";
+  if (status === "generated")
+    note = '<div class="meta">这个结构已经生成过，重新生成会替换掉现在的结果。</div>';
+  if (status === "active")
+    note = '<div class="meta">这个结构正在生成中。</div>';
+  const ready = generateReady() && status !== "active";
+  return `<div class="level-actions"><button data-level-gen-structure${ready ? "" : " disabled"}>生成此结构</button></div>${note}`;
 }
 
 function missingToolsHtml() {
@@ -958,7 +1070,7 @@ function batchItemChip(item) {
 }
 
 function batchItemHtml(item) {
-  const label = item.pick ? objectName(item.pick) : cellLabel(item.cell);
+  const label = item.structure ? objectName(item.structure) : cellLabel(item.cell);
   const line = `<span class="ellipsis" title="${esc(label)}">${esc(label)}</span>${batchItemChip(item)}`;
   let note = "";
   if ((item.state === "failed" || item.state === "skipped") && item.error)
@@ -995,7 +1107,7 @@ function batchHtml() {
   else if (batch.running && !running && tally(["pending"]))
     note = BATCH_NOTES.waiting;
   const head = parts.join(" · ");
-  const fold = `<details class="fold" data-level-fold="batch"${foldOpen.batch ? " open" : ""}><summary>各格进度</summary>${items.map(batchItemHtml).join("")}</details>`;
+  const fold = `<details class="fold" data-level-fold="batch"${foldOpen.batch ? " open" : ""}><summary>各项进度</summary>${items.map(batchItemHtml).join("")}</details>`;
   return `<div class="level-batch"><div data-err-scope><div class="level-row"><span class="level-text">${esc(head)}</span>${batchActionHtml(batch)}</div><span class="err"></span></div>${note ? `<div class="meta">${esc(note)}</div>` : ""}<div class="err">${esc(batch.error ?? "")}</div>${fold}</div>`;
 }
 
@@ -1017,29 +1129,45 @@ function cellSelectionHtml() {
   return `<div class="level-row"><span class="ellipsis">已选 ${chosen.length} 格 · 共 ${objects} 个物件</span><button class="link level-link" data-level-cells-clear>清除</button></div>${notes.map((note) => `<div class="level-warn">${esc(note)}</div>`).join("")}`;
 }
 
-function cellPanelHtml() {
-  const counts = cellCounts();
+function countChips(label, counts) {
   const active = counts.active ? `<span class="chip info">进行中 ${counts.active}</span>` : "";
-  const chips = `<div class="level-chips"><span class="chip">未生成 ${counts.coarse}</span><span class="chip ok">已生成 ${counts.generated}</span>${active}</div>`;
-  return `<div class="section-title">分块生成</div>${batchHtml()}<div class="meta">${esc(CELL_INTRO)}</div>${chips}${cellSelectionHtml()}`;
+  return `<div class="level-chips"><span class="meta">${label}</span><span class="chip">未生成 ${counts.coarse}</span><span class="chip ok">已生成 ${counts.generated}</span>${active}</div>`;
 }
 
-function generateButtonHtml(which, label, count, extraClass) {
+function structureListHtml() {
+  const entries = structuresOf();
+  if (!entries.length)
+    return "";
+  const rows = entries.map((entry) => `<button class="level-item" data-level-structure="${esc(entry.id)}" title="在选取工具里选中它"><span class="ellipsis">${esc(objectName(entry.id))}</span>${structureChip(entry.status)}</button>`).join("");
+  return `<details class="fold" data-level-fold="structures"${foldOpen.structures ? " open" : ""}><summary>结构 ${entries.length}</summary>${rows}</details>`;
+}
+
+function cellPanelHtml() {
+  const structures = structuresOf().length ? countChips("结构", statusCounts(structuresOf())) : "";
+  return `<div class="section-title">分块生成</div>${batchHtml()}<div class="meta">${esc(CELL_INTRO)}</div>${countChips("格子", cellCounts())}${structures}${cellSelectionHtml()}${structureListHtml()}`;
+}
+
+function generateButtonHtml(which, label, count, confirmText, extraClass) {
   if (confirming === which)
-    return `<button class="primary" data-level-gen-confirm${generateReady() && count ? "" : " disabled"}>确认生成 ${count} 格</button><button data-level-gen-cancel>取消</button>`;
+    return `<button class="primary" data-level-gen-confirm${generateReady() && count ? "" : " disabled"}>确认生成 ${confirmText}</button><button data-level-gen-cancel>取消</button>`;
   const cls = extraClass ? ` class="${extraClass}"` : "";
   return `<button${cls} data-level-gen="${which}"${generateReady() && count ? "" : " disabled"}>${label}</button>`;
 }
 
 function cellActionsHtml() {
   const selected = generatableCells().length;
-  const all = cellCounts().coarse;
+  const coarseCells = cellCounts().coarse;
+  const coarseStructures = statusCounts(structuresOf()).coarse;
+  const all = coarseCells + coarseStructures;
+  let allText = `${coarseCells} 格`;
+  if (coarseStructures)
+    allText += `、${coarseStructures} 个结构`;
   const options = PARALLEL_OPTIONS.map((value) => `<option value="${value}"${value === parallel ? " selected" : ""}>${value}</option>`).join("");
-  const buttons = `${generateButtonHtml("selected", `生成所选 ${selected} 格`, selected, "primary")}${generateButtonHtml("all", `生成全部未生成的 ${all} 格`, all, "")}`;
+  const buttons = `${generateButtonHtml("selected", `生成所选 ${selected} 格`, selected, `${selected} 格`, "primary")}${generateButtonHtml("all", `生成全部未生成的 ${allText}`, all, allText, "")}`;
   let note = "";
   if (confirming)
     note = `<div class="meta">会依次运行 ${confirming === "all" ? all : selected} 次 agent。参考：之前两次区域修改各用了 5–8 分钟、8–9 万 token。</div>`;
-  return `<label class="meta level-check"><input type="checkbox" id="levelAutoAccept"${autoAccept ? " checked" : ""}> 没有告警时自动接受</label><div class="meta">不勾选时每格停在待确认，相邻的格子要等它确认后才开始。</div><label class="level-field meta">同时运行 <select id="levelParallel">${options}</select></label><div class="level-actions">${buttons}</div>${note}${missingToolsHtml()}`;
+  return `<label class="meta level-check"><input type="checkbox" id="levelAutoAccept"${autoAccept ? " checked" : ""}> 没有告警时自动接受</label><div class="meta">不勾选时每项停在待确认，范围相邻的条目要等它确认后才开始。</div><label class="level-field meta">同时运行 <select id="levelParallel">${options}</select></label><div class="level-actions">${buttons}</div>${note}${missingToolsHtml()}`;
 }
 
 function historyRow(brief) {
@@ -1101,7 +1229,7 @@ function unlockHtml() {
   const requests = edit.unlockRequests ?? [];
   const items = requests.map((request, index) => `<div class="level-unlock"><label><input type="checkbox" data-unlock-id="${esc(request.id)}"${unchecked.has(request.id) ? "" : " checked"}><button class="link" data-level-unlock-focus="${index}" title="在视口里对准">${esc(request.name ?? request.id)}</button></label><div class="meta">${esc(request.reason ?? "")}</div></div>`).join("");
   const buttons = `<button class="primary" data-level-op="unlock"${unlockIds().length ? "" : " disabled"}>同意所选并继续</button><button data-level-op="reject">丢弃修改</button>`;
-  return `<div class="level-gap">agent 申请解锁 ${requests.length} 个物件</div>${items}<div class="meta level-gap">同意后这些物件可以被修改，允许范围扩大到虚线框。</div>${actionBlock(buttons)}`;
+  return `<div class="level-gap">agent 申请把 ${requests.length} 个物件加入选取</div>${items}<div class="meta level-gap">同意后这些物件加入选取、可以被修改，允许范围扩大到虚线框。</div>${actionBlock(buttons)}`;
 }
 
 function summaryHtml() { return edit.summary ? `<div class="level-gap level-text">${esc(edit.summary)}</div>` : ""; }
@@ -1113,17 +1241,29 @@ function countsHtml() {
   return `<div class="level-chips"><span class="chip">新增 ${esc(counts.added ?? 0)}</span><span class="chip">修改 ${esc(counts.modified ?? 0)}</span><span class="chip">删除 ${esc(counts.removed ?? 0)}</span></div>`;
 }
 
-function warningRow(entry, index) {
+function noteHtml(note) { return `<div class="meta level-note">agent 说明：${esc(note.note ?? "")}</div>`; }
+
+function warningRow(entry, index, notes) {
   const title = entry.title ? `<div class="title"><b>${esc(entry.title)}</b></div>` : "";
   const target = entry.targetName ? `<div class="meta">${esc(entry.targetName)}</div>` : "";
-  return `<button class="todo" data-level-warning="${index}"><div class="t"><span class="dot warn"></span><div class="body">${title}<div class="detail clamp level-clamp3" title="${esc(entry.message)}">${esc(entry.message)}</div>${target}</div></div></button>`;
+  return `<button class="todo" data-level-warning="${index}"><div class="t"><span class="dot warn"></span><div class="body">${title}<div class="detail clamp level-clamp3" title="${esc(entry.message)}">${esc(entry.message)}</div>${target}${notes.map(noteHtml).join("")}</div></div></button>`;
 }
 
+// 告警回传后 agent 对保留告警的说明（warningNotes）按 code 挂在该 code 的第一条告警下；对不上任何告警的放在最后。
 function warningsHtml() {
   const warnings = edit.checks?.warnings ?? [];
-  if (!warnings.length)
+  const notes = edit.warningNotes ?? [];
+  const shown = new Set();
+  const rows = warnings.map((entry, index) => {
+    const own = shown.has(entry.code) ? [] : notes.filter((note) => note.code === entry.code);
+    shown.add(entry.code);
+    return warningRow(entry, index, own);
+  });
+  const rest = notes.filter((note) => !shown.has(note.code));
+  if (!rows.length && !rest.length)
     return "";
-  return `<div class="section-title gap-top">告警 ${warnings.length}</div>${warnings.map(warningRow).join("")}`;
+  const extra = rest.map((note) => `<div class="meta level-note">${esc(note.code ?? "")} · agent 说明：${esc(note.note ?? "")}</div>`).join("");
+  return `<div class="section-title gap-top">告警 ${warnings.length}</div>${rows.join("")}${extra}`;
 }
 
 function renderShot(url, label, name) {
@@ -1185,7 +1325,7 @@ function editHtml() {
   const prompt = edit.prompt ?? "";
   const promptTitle = prompt ? ` title="${esc(prompt)}"` : "";
   const generate = isGenerate(edit);
-  const way = generate ? generateLabel(edit) : modeSummary(edit.mode, edit.box, edit.picked);
+  const way = generate ? generateLabel(edit) : selectionSummary(edit.box, editSelected(edit));
   const meta = [way, formatTime(edit.createdAt)].filter(Boolean).join(" · ");
   const fallback = generate ? "（无补充要求）" : "（手工修改）";
   return `<button class="ghost level-back" data-level-back>← 返回选区</button><div class="level-row"><b class="ellipsis">${esc(edit.id)}</b>${statusChip(edit.status)}</div><div class="clamp level-clamp3 level-text"${promptTitle}>${esc(prompt || fallback)}</div><div class="meta">${esc(meta)}</div>${stateHtml()}`;
@@ -1229,6 +1369,7 @@ function renderPanel() {
   setHtml($("levelBody"), panelBodyHtml());
   setHtml($("levelHistory"), selecting ? historyHtml() : "");
   renderAsk();
+  renderBanner();
   syncElapsed();
   // 过程输出变长时滚到末尾。
   const log = $("levelBody").querySelector(".level-log");
@@ -1256,8 +1397,7 @@ export function renderLevel(state, isVisible) {
   $("levelWrap").classList.toggle("hidden", !visible);
   $("levelPanel").classList.toggle("hidden", !visible);
   if (!visible) {
-    $("levelTools").classList.add("hidden");
-    $("levelLegend").classList.add("hidden");
+    for (const id of ["levelTools", "levelToolsLeft", "levelNavBox", "levelLegend", "levelBanner"]) $(id).classList.add("hidden");
     view?.setActive(false);
     poller.stop();
     stopElapsed();
@@ -1274,14 +1414,11 @@ export function renderLevel(state, isVisible) {
 const LEVEL_CLICKS = [
   ["[data-level-tool]", (element) => chooseTool(element.dataset.levelTool)],
   ["[data-level-nav]", (element) => chooseNav(element.dataset.levelNav)],
+  ["[data-level-home]", () => view?.frameAll()],
   ["[data-level-side]", (element) => chooseSide(element.dataset.levelSide)],
   ["#levelClipFlip", flipClip],
   ["[data-level-bootstrap]", (element) => act(element, bootstrap)],
-  ["[data-level-clear]", () => {
-    dropSelection();
-    syncView();
-    renderAll();
-  }],
+  ["[data-level-clear]", clearSelection],
   ["[data-level-start]", (element) => act(element, () => startEdit(true))],
   ["[data-level-manual]", (element) => act(element, () => startEdit(false))],
   ["[data-level-edit]", (element) => act(element, () => openEdit(element.dataset.levelEdit))],
@@ -1292,7 +1429,8 @@ const LEVEL_CLICKS = [
   ["[data-level-gen]", (element) => act(element, () => askGenerate(element.dataset.levelGen))],
   ["[data-level-gen-confirm]", (element) => act(element, () => generateCells(confirming))],
   ["[data-level-gen-cancel]", cancelGenerate],
-  ["[data-level-gen-pick]", (element) => act(element, generatePick)],
+  ["[data-level-gen-structure]", (element) => act(element, generateStructure)],
+  ["[data-level-structure]", (element) => chooseStructure(element.dataset.levelStructure)],
   ["[data-level-batch-stop]", (element) => act(element, stopBatch)],
   ["[data-level-batch-hide]", hideBatch],
   ["[data-level-cells-clear]", clearCells],
@@ -1373,12 +1511,26 @@ function onPromptKey(event) {
     act(button, () => startEdit(true));
 }
 
+// Esc 清除选取；输入框里、第一人称退出（视口已处理）时不响应。
+function onKey(event) {
+  if (event.key !== "Escape" || event.defaultPrevented || !visible || edit || !selection)
+    return;
+  if (event.target.closest?.("input, textarea, select"))
+    return;
+  clearSelection();
+}
+
 export function initLevel() {
   document.addEventListener("click", onClick);
+  document.addEventListener("keydown", onKey);
   document.addEventListener("input", onInput);
   document.addEventListener("change", onChange);
   document.addEventListener("toggle", onToggle, true);
   $("levelPrompt").addEventListener("keydown", onPromptKey);
+  viewHooks.level = (camera) => {
+    if (view && camera?.position && camera?.target)
+      view.flyTo(camera.position, camera.target, camera.fovDeg);
+  };
   window.addEventListener("focus", () => {
     if (visible)
       refreshLevel();

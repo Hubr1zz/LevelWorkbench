@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://artpipeline.local/spec/level.schema.json",
   "title": "落地几何 v0",
-  "description": "level/level.json 的结构校验（区域编辑规范第 3 节）。ID 唯一、来源是否存在、网格文件是否存在、尺寸上限与豁免、场景范围等语义检查由 artpipeline/level.py 完成。",
+  "description": "level/level.json 的结构校验（区域编辑规范第 3 节）。ID 唯一、来源是否存在、网格文件是否存在、地形尺寸上限、场景范围等语义检查由 artpipeline/level.py 完成。",
   "type": "object",
   "additionalProperties": false,
   "required": ["schemaVersion", "grid", "objects"],
@@ -21,7 +21,7 @@
       "properties": {
         "snap": { "$ref": "#/$defs/positive" },
         "minBox": { "$ref": "#/$defs/positive" },
-        "maxBox": { "type": "array", "items": { "$ref": "#/$defs/positive" }, "minItems": 3, "maxItems": 3 },
+        "maxBox": { "type": "array", "items": { "$ref": "#/$defs/positive" }, "minItems": 3, "maxItems": 3, "description": "已废弃，选框不再有边长上限；保留以兼容旧数据" },
         "contextMargin": { "$ref": "#/$defs/nonNegative" },
         "overflow": { "$ref": "#/$defs/nonNegative" },
         "generateOverflow": { "$ref": "#/$defs/nonNegative" },
@@ -53,7 +53,8 @@
         "mesh": { "type": "string", "minLength": 1, "description": "网格文件路径，相对于 level.json 所在目录" },
         "transform": { "$ref": "#/$defs/transform" },
         "nav": { "$ref": "#/$defs/nav" },
-        "oversized": { "type": "boolean", "description": "为 true 时豁免尺寸上限并整体锁定" },
+        "layer": { "enum": ["terrain", "structure"], "description": "terrain 地形（按格切分，每轴不超过格子边长）/ structure 结构（整件，不设尺寸上限），缺省为 structure" },
+        "oversized": { "type": "boolean", "description": "已废弃，按 structure 读" },
         "aabb": {
           "type": "object", "additionalProperties": false, "required": ["min", "max"],
           "description": "世界包围盒，由工具在合并时写入",

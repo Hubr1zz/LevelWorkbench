@@ -13,12 +13,18 @@ LEVEL_FILE = "level.json"
 MESH_DIR = "meshes"
 EDIT_DIR = "edits"
 DEFAULT_CELL_SIZE = [32.0, 32.0, 16.0]
-EDIT_DEFAULTS = {"snap": 1.0, "minBox": 4.0, "maxBox": [64.0, 64.0, 32.0], "contextMargin": 8.0, "overflow": 0.0, "generateOverflow": 4.0, "leakRays": 64}
-EXEMPT_ROLES = ("hero", "landmark")
-EXEMPT_NAV = "vista"
+EDIT_DEFAULTS = {"snap": 1.0, "minBox": 4.0, "contextMargin": 8.0, "overflow": 4.0, "generateOverflow": 4.0, "leakRays": 64}
 EPSILON = 1e-3
-EDITABLE, LOCKED, CONTEXT = "editable", "locked", "context"
-MODE_BOX, MODE_PICK, MODE_CELL = "box", "pick", "cell"
+EDITABLE, CONTEXT = "editable", "context"
+MODE_SELECT, MODE_CELL = "select", "cell"
+LEGACY_MODES = ("box", "pick")   # 旧模型的框选 / 点选记录，读入时按 select 处理
+TERRAIN, STRUCTURE = "terrain", "structure"
+LAYERS = (TERRAIN, STRUCTURE)
+KIND_EDIT, KIND_GENERATE = "edit", "generate"   # 区域修改 / 分块生成（第 5 节）
+
+
+class EditError(Exception):
+    """修改无法进行，消息为中文说明。"""
 
 
 def level_path(scene): return os.path.join(scene.dir, LEVEL_DIR, LEVEL_FILE)
@@ -54,12 +60,28 @@ def object_aabb(mesh_path, transform_data):
     return mathutil.aabb_of_points([mathutil.apply(transform, point) for point in glb.load_points(mesh_path)])
 
 
-def can_be_oversized(scene, obj):
-    """3.2 豁免条件：nav 为 vista，或来源形体的 role 为 hero / landmark。"""
-    if obj["nav"] == EXEMPT_NAV:
-        return True
-    form = scene.index("forms").get(obj.get("source"))
-    return form is not None and form.get("role") in EXEMPT_ROLES
+def layer_of(obj):
+    """物件所在的层：缺省（含旧数据里的 oversized）为结构（3.2）。"""
+    return obj.get("layer", STRUCTURE)
+
+
+def kind_of(edit): return edit.get("kind", KIND_EDIT)  # 早于分块生成的记录没有 kind
+
+
+def mode_of(edit):
+    """修改模式：旧记录的 box / pick 按 select 读（4.1）。"""
+    if edit["mode"] in LEGACY_MODES:
+        return MODE_SELECT
+    return edit["mode"]
+
+
+def selected_of(edit):
+    """选取模式下选中的物件 ID：有 selected 用它，旧记录按 identities 里可改的推出；整格修改为空。"""
+    if "selected" in edit:
+        return list(edit["selected"])
+    if mode_of(edit) != MODE_SELECT:
+        return []
+    return [obj_id for obj_id, identity in edit.get("identities", {}).items() if identity == EDITABLE]
 
 
 def valid_sources(scene):
@@ -125,10 +147,10 @@ class Level:
         return low, [low[i] + self.cell_size[i] for i in range(3)]
 
     def cells(self):
-        """{格子: [物件条目…]}：只含非 oversized 物件，按 cell_of 归属。空格子不出现。"""
+        """{格子: [物件条目…]}：只含地形物件，按 cell_of 归属。空格子不出现。"""
         cells = {}
         for obj in self.data["objects"]:
-            if not obj.get("oversized"):
+            if layer_of(obj) == TERRAIN:
                 cells.setdefault(self.cell_of(obj), []).append(obj)
         return cells
 
@@ -146,70 +168,70 @@ class Level:
     def reload(self): self.data = load_json(self.path)
 
 
-# ---- 修改范围与身份（4.1、4.3、4.5、第 5 节）----
+# ---- 选取、范围与身份（4.1、4.3、4.5、第 5 节）----
 def _edit_box(edit): return edit["box"]["min"], edit["box"]["max"]
 
 
-def read_box(level, edit): return expand_box(_edit_box(edit), level.setting("contextMargin"))
+def select_by_box(level, box):
+    """与 box（{min, max}）接触的物件 ID，按 level.json 顺序：结构看 aabb，地形看它所在格子的格子盒。"""
+    target = box["min"], box["max"]
+    selected = []
+    for obj in level.data["objects"]:
+        reach = box_of(obj) if layer_of(obj) != TERRAIN else level.cell_box(level.cell_of(obj))
+        if boxes_touch(reach, target):
+            selected.append(obj["id"])
+    return selected
 
 
-def _owned(level, edit, obj):
-    """按修改方式直接属于可改集合：点选对象、格子归属，或框选完全在内 / 已解锁。"""
-    if edit["mode"] == MODE_PICK:
-        return obj["id"] == edit.get("picked")
-    if edit["mode"] == MODE_BOX and obj["id"] in edit.get("unlocked", []):
-        return True
-    if obj.get("oversized"):
-        return False
-    if edit["mode"] == MODE_CELL:
-        return level.cell_of(obj) == tuple(edit["cell"])
-    return box_inside(box_of(obj), _edit_box(edit))
+def editable_ids(level, edit):
+    """可改集合的 ID：选取模式为选中的物件（已不存在的跳过），整格修改为归属该格的地形物件。"""
+    if mode_of(edit) == MODE_CELL:
+        return [obj["id"] for obj in level.cells().get(tuple(edit["cell"]), [])]
+    objects = level.index()
+    return [obj_id for obj_id in selected_of(edit) if obj_id in objects]
+
+
+def selection_box(level, edit):
+    """选取范围：选取模式为全部选中物件 aabb 与用户选框的外接盒；整格修改为格子盒。选中为空且没有选框时 EditError。"""
+    if mode_of(edit) == MODE_CELL:
+        return level.cell_box(edit["cell"])
+    objects = level.index()
+    boxes = [box_of(objects[obj_id]) for obj_id in editable_ids(level, edit)]
+    if edit.get("box"):
+        boxes.append(_edit_box(edit))
+    if not boxes:
+        raise EditError("没有选中任何模型")
+    return mathutil.aabb_union(boxes)
+
+
+def allowed_box(level, edit):
+    """允许范围：新增或修改后的物件 aabb 必须落在其中（用 box_inside 判定）。选取范围外扩 overflow，生成时外扩 generateOverflow。"""
+    key = "generateOverflow" if kind_of(edit) == KIND_GENERATE else "overflow"
+    return expand_box(selection_box(level, edit), level.setting(key))
+
+
+def read_box(level, edit): return expand_box(selection_box(level, edit), level.setting("contextMargin"))
 
 
 def classify(level, edit):
-    """{物件 ID: EDITABLE / LOCKED / CONTEXT}；区域包之外的物件不出现。"""
-    box, context = _edit_box(edit), read_box(level, edit)
+    """{物件 ID: EDITABLE / CONTEXT}；区域包之外的物件不出现。"""
+    editable, context = set(editable_ids(level, edit)), read_box(level, edit)
     identities = {}
     for obj in level.data["objects"]:
-        if _owned(level, edit, obj):
+        if obj["id"] in editable:
             identities[obj["id"]] = EDITABLE
-        elif boxes_touch(box_of(obj), box):
-            identities[obj["id"]] = LOCKED
         elif boxes_touch(box_of(obj), context):
             identities[obj["id"]] = CONTEXT
     return identities
 
 
-def allowed_box(level, edit, before=None):
-    """新增或修改后的物件 aabb 必须落在其中（用 box_inside 判定）。before 为被修改物件修改前的条目。"""
-    box = _edit_box(edit)
-    if edit["mode"] == MODE_PICK:
-        return box
-    if edit["mode"] == MODE_CELL:
-        return expand_box(box, level.setting("generateOverflow"))
-    expanded = expand_box(box, level.setting("overflow"))
-    if before is None or before["id"] not in edit.get("unlocked", []):
-        return expanded
-    return mathutil.aabb_union([box_of(before), expanded])
-
-
-def write_boxes(level, edit):
-    """修改可能写入的范围：允许范围，框选时再加上仍存在的已解锁物件各自的允许范围。"""
-    boxes = [allowed_box(level, edit)]
-    if edit["mode"] != MODE_BOX:
-        return boxes
-    objects = level.index()
-    boxes.extend(allowed_box(level, edit, objects[obj_id]) for obj_id in edit.get("unlocked", []) if obj_id in objects)
-    return boxes
-
-
 # ---- 数据层规则（第 6 节）----
-def check_object_size(level, obj, report, target):
-    """非豁免物件 aabb 每轴不超过格子边长。"""
+def check_terrain_size(level, obj, report, target):
+    """地形物件 aabb 每轴不超过格子边长；结构不设上限（3.2）。"""
     extent = _extent(box_of(obj))
-    if obj.get("oversized") or all(extent[i] <= level.cell_size[i] + EPSILON for i in range(3)):
+    if layer_of(obj) != TERRAIN or all(extent[i] <= level.cell_size[i] + EPSILON for i in range(3)):
         return
-    report.add("E", "level.object-oversize", f"物件尺寸 {rounded(extent)} 超过格子边长 {rounded(level.cell_size)}", target)
+    report.add("E", "level.terrain-oversize", f"地形物件尺寸 {rounded(extent)} 超过格子边长 {rounded(level.cell_size)}", target)
 
 
 def check_object_bounds(level, obj, report, target):
@@ -256,7 +278,5 @@ def check(scene, report):
         if "source" in obj and obj["source"] not in sources:
             report.add("E", "id.unknown", f"物件 source 引用了不存在的形体或群落实例：{obj['source']}", obj_id)
         check_object_mesh(level, obj, report, obj_id)
-        check_object_size(level, obj, report, obj_id)
-        if obj.get("oversized") and not can_be_oversized(scene, obj):
-            report.add("E", "level.oversized-not-allowed", f"oversized 只允许用于来源形体 role 为 {'/'.join(EXEMPT_ROLES)} 或 nav 为 {EXEMPT_NAV} 的物件（source：{obj.get('source') or '无'}，nav：{obj['nav']}）", obj_id)
+        check_terrain_size(level, obj, report, obj_id)
         check_object_bounds(level, obj, report, obj_id)

@@ -10,12 +10,14 @@
     "modify": { "type": "array", "items": { "$ref": "#/$defs/modify" } },
     "remove": { "type": "array", "items": { "$ref": "#/$defs/id" } },
     "unlockRequests": { "type": "array", "items": { "$ref": "#/$defs/unlockRequest" } },
+    "warningNotes": { "type": "array", "items": { "$ref": "#/$defs/warningNote" }, "description": "告警回传后 agent 对保留的告警的说明" },
     "summary": { "type": "string", "description": "一句中文说明做了什么" }
   },
   "$defs": {
     "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$" },
     "vec3": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
     "nav": { "enum": ["auto", "walkable", "blocked", "decor", "vista"] },
+    "layer": { "enum": ["terrain", "structure"] },
     "mesh": { "type": "string", "minLength": 1, "description": "网格文件路径，相对于 work/ 目录" },
     "transform": {
       "type": "object", "additionalProperties": false, "required": ["position"],
@@ -32,7 +34,8 @@
         "source": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.#-]*$" },
         "mesh": { "$ref": "#/$defs/mesh" },
         "transform": { "$ref": "#/$defs/transform" },
-        "nav": { "$ref": "#/$defs/nav" }
+        "nav": { "$ref": "#/$defs/nav" },
+        "layer": { "$ref": "#/$defs/layer" }
       }
     },
     "modify": {
@@ -41,12 +44,17 @@
         "id": { "$ref": "#/$defs/id" },
         "mesh": { "$ref": "#/$defs/mesh" },
         "transform": { "$ref": "#/$defs/transform" },
-        "nav": { "$ref": "#/$defs/nav" }
+        "nav": { "$ref": "#/$defs/nav" },
+        "layer": { "$ref": "#/$defs/layer" }
       }
     },
     "unlockRequest": {
       "type": "object", "additionalProperties": false, "required": ["id", "reason"],
       "properties": { "id": { "$ref": "#/$defs/id" }, "reason": { "type": "string" } }
+    },
+    "warningNote": {
+      "type": "object", "additionalProperties": false, "required": ["code", "note"],
+      "properties": { "code": { "type": "string" }, "note": { "type": "string" } }
     }
   }
 }

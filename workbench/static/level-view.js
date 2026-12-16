@@ -1,4 +1,5 @@
-// 关卡视口：只负责 three.js 的显示与交互，不发请求。数据由 level.js 传入，用户操作通过回调交回。
+// 3D 视口：只负责 three.js 的显示与交互，不发请求。数据由调用方传入，用户操作通过回调交回。
+// 两种内容：落地几何（setLevel，level.js 使用）与阶段一的代理体（setProxies，proxy.js 使用），一个实例只装其中一种。
 // 关卡数据 Z 向上、单位米：把 three 的默认上方向改成 Z，three 的世界坐标直接等于关卡坐标。
 // glTF 网格是 Y 向上，每个物件 Group 里先套一个绕 X 轴 +90° 的子 Group，(x, y, z)_gltf → (x, -z, y)。
 import * as THREE from "three";
@@ -36,17 +37,26 @@ const POINT_PIXELS = 6;
 const MARK_LINE = 3;
 const OVERLAY_ORDER = 10;
 const DASH = { dashSize: 1, gapSize: 0.6 };
-const DEFAULT_SETTINGS = { snap: 1, minBox: 4, maxBox: [64, 64, 32] };
+const DEFAULT_SETTINGS = { snap: 1, minBox: 4 };
 const AXES = { x: 0, y: 1, z: 2 };
 const DOWN = new THREE.Vector3(0, 0, -1);
 // 第一人称移动键：[前后, 左右]
 const MOVE_KEYS = { KeyW: [1, 0], ArrowUp: [1, 0], KeyS: [-1, 0], ArrowDown: [-1, 0], KeyD: [0, 1], ArrowRight: [0, 1], KeyA: [0, -1], ArrowLeft: [0, -1] };
-const COLOR_VARS = { clay: "--level-clay", editable: "--level-editable", locked: "--level-locked", rest: "--level-rest", changed: "--level-changed" };
+const COLOR_VARS = { clay: "--level-clay", editable: "--level-editable", context: "--level-context", rest: "--level-rest", changed: "--level-changed" };
+// 快速选取时未选中的物件半透明虚化，不写深度，不挡住后面选中的物件。
+const FADED_VARS = { fadedContext: "--level-context", fadedRest: "--level-rest" };
+const FADED_OPACITY = 0.15;
 const BOX_EDGES = [0, 1, 1, 2, 2, 3, 3, 0, 4, 5, 5, 6, 6, 7, 7, 4, 0, 4, 1, 5, 2, 6, 3, 7];
 // 格子线框：按状态着色；选中的格子改用 --text-1，并在外面再叠一层略大的不透明线框，看起来更亮。
 const CELL_COLOR_VARS = { coarse: "--level-rest", generated: "--ok", active: "--accent" };
 const CELL_OPACITY = 0.6;
 const CELL_GROW = 0.15;
+// 代理体网格里材质名为 zone_<类别>，颜色与图片分区图、图例同源。
+const ZONE_PREFIX = "zone_";
+const ZONE_VARS = { walkable: "--zone-walk", unreachable: "--zone-unreach", blocked: "--zone-block", water: "--zone-water", vista: "--zone-vista", decor: "--zone-decor", spawn: "--zone-spawn" };
+const DEFAULT_FOV = 50;
+const MARKER_PIXELS = 7;
+const CAMERA_LINE_RATIO = 0.04;
 
 // 颜色从 CSS 变量读，与图例同源。
 function cssColor(name) {
@@ -158,7 +168,7 @@ export function createLevelView(host, callbacks = {}) {
   host.appendChild(canvas);
 
   const scene = new THREE.Scene();
-  const camera = new THREE.PerspectiveCamera(50, 1, ORBIT_NEAR, MIN_FAR);
+  const camera = new THREE.PerspectiveCamera(DEFAULT_FOV, 1, ORBIT_NEAR, MIN_FAR);
   camera.up.set(0, 0, 1);
   camera.position.set(0, -SPAWN_DISTANCE * Math.cos(VIEW_PITCH), SPAWN_DISTANCE * Math.sin(VIEW_PITCH));
   const sun = new THREE.DirectionalLight(0xffffff, 2);
@@ -167,15 +177,21 @@ export function createLevelView(host, callbacks = {}) {
 
   // 每种颜色一份共享材质，物件换颜色时只换材质引用。
   const materials = Object.fromEntries(Object.entries(COLOR_VARS).map(([key, name]) => [key, new THREE.MeshStandardMaterial({ color: cssColor(name), roughness: 1, metalness: 0, side: THREE.DoubleSide })]));
+  const fadedMaterials = Object.fromEntries(Object.entries(FADED_VARS).map(([key, name]) => [key, new THREE.MeshStandardMaterial({ color: cssColor(name), roughness: 1, metalness: 0, side: THREE.DoubleSide, transparent: true, opacity: FADED_OPACITY, depthWrite: false })]));
+  Object.assign(materials, fadedMaterials);
+  const faded = new Set(Object.values(fadedMaterials));
+  const zoneMaterials = Object.fromEntries(Object.entries(ZONE_VARS).map(([key, name]) => [key, new THREE.MeshStandardMaterial({ color: cssColor(name), roughness: 1, metalness: 0, side: THREE.DoubleSide })]));
   const accent = cssColor("--accent");
   const warn = cssColor("--warn");
   const danger = cssColor("--danger");
   const cellSelected = cssColor("--text-1");
   const cellColors = Object.fromEntries(Object.entries(CELL_COLOR_VARS).map(([key, name]) => [key, cssColor(name)]));
   const cellMaterial = new THREE.LineBasicMaterial({ vertexColors: true, opacity: CELL_OPACITY, depthTest: false, depthWrite: false, transparent: true });
-  const lineMaterials = { box: overlayLine(accent), picked: overlayLine(accent), hover: overlayLine(cssColor("--text-2")), warnObject: overlayLine(warn), warnBox: overlayDashed(warn), danger: overlayLine(danger), cellSelected: overlayLine(cellSelected) };
+  const lineMaterials = { box: overlayLine(accent), allowed: overlayDashed(accent), picked: overlayLine(accent), hover: overlayLine(cssColor("--text-2")), warnObject: overlayLine(warn), warnBox: overlayDashed(warn), danger: overlayLine(danger), cellSelected: overlayLine(cellSelected) };
   const handleMaterial = overlayMesh(accent);
   const pointMaterial = overlayMesh(danger);
+  const markerMaterials = { camera: overlayMesh(cssColor("--text-2")), cameraOn: overlayMesh(accent), spawn: overlayMesh(cssColor("--zone-spawn")) };
+  const markerLines = { camera: overlayLine(cssColor("--text-2")), cameraOn: overlayLine(accent) };
   const handleGeometry = new THREE.BoxGeometry(1, 1, 1);
   const pointGeometry = new THREE.SphereGeometry(1, 16, 12);
   const sharedGeometries = new Set([handleGeometry, pointGeometry]);
@@ -230,11 +246,16 @@ export function createLevelView(host, callbacks = {}) {
   let loadedVersion = null;
   let loadToken = 0;
   let framed = false;
+  let proxyUrl = null;
+  let proxyExtras = null;
+  let frameBox = null;
+  let shading = "zones";
   let tool = "browse";
   let nav = "orbit";
   let clipPlane = null;
   let layer = null;
   let identities = null;
+  let fade = false;
   let changes = null;
   let changeOptions = { applied: false, side: "after", tint: true };
   let box = null;
@@ -420,10 +441,7 @@ export function createLevelView(host, callbacks = {}) {
           report();
         });
     }
-    const size = next.bounds ? toBox3(next.bounds).getSize(new THREE.Vector3()).length() : 0;
-    camera.far = Math.max(MIN_FAR, size * 4);
-    camera.updateProjectionMatrix();
-    orbit.maxDistance = camera.far / 2;
+    fitFar(next.bounds);
     if (!framed)
       frameLevel();
     framed = true;
@@ -432,7 +450,105 @@ export function createLevelView(host, callbacks = {}) {
     setMarks(marks);
   }
 
-  // 首次载入取景：有出生点时对准出生点；否则框住全部非超大物件。
+  function fitFar(bounds) {
+    const size = bounds ? toBox3(bounds).getSize(new THREE.Vector3()).length() : 0;
+    camera.far = Math.max(MIN_FAR, size * 4);
+    camera.updateProjectionMatrix();
+    orbit.maxDistance = camera.far / 2;
+  }
+
+  // ---- 代理体（阶段一）----
+  // 一个 GLB 装全部代理体（世界坐标、Y 向上）：顶层节点的 userData.owner 是形体或实例 ID，没有 owner 的是出生点、瀑布等标记物。
+  function setProxies(next) {
+    if ((next?.url ?? null) === proxyUrl)
+      return;
+    proxyUrl = next?.url ?? null;
+    const token = ++loadToken;
+    for (const record of baseRecords.values())
+      removeRecord(record);
+    baseRecords = new Map();
+    if (proxyExtras)
+      levelRoot.remove(proxyExtras);
+    proxyExtras = null;
+    frameBox = null;
+    pickables = null;
+    if (!next) {
+      refreshScene();
+      refreshPicked();
+      return;
+    }
+    level = { characterHeight: next.characterHeight, spawn: next.spawn, bounds: next.bounds, objects: [] };
+    fitFar(next.bounds);
+    callbacks.onProgress?.(0, 1, 0);
+    loader.loadAsync(next.url).then((gltf) => {
+      if (token !== loadToken || disposed)
+        return;
+      attachProxies(gltf.scene, next.owners ?? []);
+      callbacks.onProgress?.(1, 1, 0);
+    }, () => {
+      if (token === loadToken)
+        callbacks.onProgress?.(1, 1, 1);
+    });
+  }
+
+  function attachProxies(source, owners) {
+    const ownerData = new Map(owners.map((owner) => [owner.id, owner]));
+    proxyExtras = new THREE.Group();
+    proxyExtras.rotation.x = Math.PI / 2;
+    levelRoot.add(proxyExtras);
+    const union = new THREE.Box3();
+    for (const node of [...source.children]) {
+      const data = ownerData.get(node.userData.owner);
+      if (!data) {
+        proxyExtras.add(node);
+        node.traverse((child) => {
+          if (child.isMesh)
+            child.material = zoneMaterials[zoneOf(child)] ?? materials.clay;
+        });
+        continue;
+      }
+      if (!baseRecords.has(data.id)) {
+        baseRecords.set(data.id, { ...createRecord(data), zoned: true });
+        if (data.kind !== "terrain" && data.nav !== "vista" && data.aabb)
+          union.union(toBox3(data.aabb));
+      }
+      const record = baseRecords.get(data.id);
+      record.upright.add(node);
+      node.traverse((child) => {
+        if (!child.isMesh)
+          return;
+        child.userData.levelRecord = record;
+        child.userData.zone = zoneOf(child);
+        record.meshes.push(child);
+      });
+    }
+    if (!union.isEmpty())
+      frameBox = { min: union.min.toArray(), max: union.max.toArray() };
+    matricesDirty = true;
+    if (!framed)
+      frameAll();
+    framed = true;
+    refreshScene();
+    refreshPicked();
+  }
+
+  function zoneOf(mesh) {
+    const name = mesh.material?.name ?? "";
+    return name.startsWith(ZONE_PREFIX) ? name.slice(ZONE_PREFIX.length) : null;
+  }
+
+  function applyZones(record) {
+    record.material = null;
+    for (const mesh of record.meshes)
+      mesh.material = zoneMaterials[mesh.userData.zone] ?? materials.clay;
+  }
+
+  function setShading(next) {
+    shading = next === "clay" ? "clay" : "zones";
+    refreshScene();
+  }
+
+  // 首次载入取景：有出生点时对准出生点；否则框住全部物件。
   function frameLevel() {
     if (Array.isArray(level.spawn)) {
       aim(new THREE.Vector3().fromArray(level.spawn), SPAWN_DISTANCE);
@@ -440,7 +556,7 @@ export function createLevelView(host, callbacks = {}) {
     }
     const union = new THREE.Box3();
     for (const data of level.objects ?? []) {
-      if (!data.oversized && data.aabb)
+      if (data.aabb)
         union.union(toBox3(data.aabb));
     }
     if (union.isEmpty() && level.bounds)
@@ -503,10 +619,13 @@ export function createLevelView(host, callbacks = {}) {
       return materials.changed;
     if (!identities)
       return materials.clay;
-    if (identities[id] === "editable")
+    const identity = identities[id];
+    if (identity === "editable")
       return materials.editable;
-    if (identities[id] === "locked")
-      return materials.locked;
+    if (fade)
+      return identity === "context" ? materials.fadedContext : materials.fadedRest;
+    if (identity === "context")
+      return materials.context;
     return materials.rest;
   }
 
@@ -522,7 +641,11 @@ export function createLevelView(host, callbacks = {}) {
     const shown = shownRecords();
     for (const record of allRecords()) {
       record.group.visible = shown.has(record) && inLayer(record.data);
-      applyMaterial(record, materialFor(record.data.id, shown.get(record)));
+      if (record.zoned && shading === "zones")
+        applyZones(record);
+      else
+        applyMaterial(record, materialFor(record.data.id, shown.get(record)));
+      record.faded = faded.has(record.material);
     }
     pickables = null;
     if (hovered && (hovered.removed || !hovered.group.visible))
@@ -545,17 +668,22 @@ export function createLevelView(host, callbacks = {}) {
     raycaster.far = Infinity;
   }
 
-  function hitLevel() {
+  // preferSolid：虚化的物件不挡拾取，先取射线上第一个未虚化的物件，没有时才取虚化的。
+  function hitLevel(preferSolid = false) {
     if (matricesDirty) {
       scene.updateMatrixWorld();
       matricesDirty = false;
     }
+    let fallback = null;
     for (const hit of raycaster.intersectObjects(pickableMeshes(), false)) {
       if (clipPlane && clipPlane.distanceToPoint(hit.point) < 0)
         continue;
-      return { point: hit.point.clone(), record: hit.object.userData.levelRecord };
+      const found = { point: hit.point.clone(), record: hit.object.userData.levelRecord };
+      if (!preferSolid || !found.record.faded)
+        return found;
+      fallback ??= found;
     }
-    return null;
+    return fallback;
   }
 
   function castDown(origin, far) {
@@ -633,9 +761,10 @@ export function createLevelView(host, callbacks = {}) {
     setHovered(null);
   }
 
+  // 选取工具：单击物件加选或去掉；Shift+单击表面在该处放置（或重放）选框。
   function handleClick(event) {
     setPointer(event.clientX, event.clientY);
-    const hit = hitLevel();
+    const hit = hitLevel(nav !== "walk" && tool === "select");
     if (nav === "walk") {
       if (hit)
         teleport(hit.point);
@@ -643,7 +772,7 @@ export function createLevelView(host, callbacks = {}) {
     }
     if (!hit)
       return;
-    if (tool === "pick") {
+    if (tool === "inspect") {
       callbacks.onPick?.(hit.record.data.id);
       return;
     }
@@ -651,8 +780,12 @@ export function createLevelView(host, callbacks = {}) {
       callbacks.onCell?.(hit.record.data.id);
       return;
     }
-    if (tool === "box" && !box)
+    if (tool !== "select")
+      return;
+    if (event.shiftKey)
       placeBox(hit.point);
+    else
+      callbacks.onSelect?.(hit.record.data.id);
   }
 
   function onDoubleClick(event) {
@@ -679,11 +812,11 @@ export function createLevelView(host, callbacks = {}) {
       setHovered(null);
       return;
     }
-    setHovered(hitLevel()?.record ?? null);
+    setHovered(hitLevel(tool === "select")?.record ?? null);
   }
 
   function baseCursor() {
-    if (nav === "walk" || tool === "browse")
+    if (nav === "walk" || tool === "browse" || tool === "inspect")
       return "";
     return "crosshair";
   }
@@ -696,21 +829,15 @@ export function createLevelView(host, callbacks = {}) {
     callbacks.onHover?.(record ? record.data : null);
   }
 
-  // ---- 选区 box ----
-  function maxBoxOf(axis) { return settings.maxBox?.[axis] ?? Infinity; }
+  // ---- 选框 box：没有边长上限，只保证不小于 minBox ----
+  function atLeast(value, low) { return value < low ? snapUp(low, settings.snap) : value; }
 
-  function clampSnapped(value, low, high) {
-    if (value < low)
-      return snapUp(low, settings.snap);
-    if (value > high)
-      return snapDown(high, settings.snap);
-    return value;
-  }
+  function atMost(value, high) { return value > high ? snapDown(high, settings.snap) : value; }
 
   function placeBox(point) {
     const next = { min: [0, 0, 0], max: [0, 0, 0] };
     for (const axis of [0, 1, 2]) {
-      const size = clampSnapped(snapTo(PLACE_SIZE, settings.snap), settings.minBox, maxBoxOf(axis));
+      const size = atLeast(snapTo(PLACE_SIZE, settings.snap), settings.minBox);
       next.min[axis] = snapTo(point.getComponent(axis) - size / 2, settings.snap);
       next.max[axis] = snapTo(next.min[axis] + size, settings.snap);
     }
@@ -800,9 +927,9 @@ export function createLevelView(host, callbacks = {}) {
     const high = next.max[axis];
     const delta = along - faceDrag.start;
     if (sign > 0)
-      next.max[axis] = clampSnapped(snapTo(high + delta, settings.snap), low + settings.minBox, low + maxBoxOf(axis));
+      next.max[axis] = atLeast(snapTo(high + delta, settings.snap), low + settings.minBox);
     else
-      next.min[axis] = clampSnapped(snapTo(low + delta, settings.snap), high - maxBoxOf(axis), high - settings.minBox);
+      next.min[axis] = atMost(snapTo(low + delta, settings.snap), high - settings.minBox);
     updateDraggedBox(next);
   }
 
@@ -829,6 +956,12 @@ export function createLevelView(host, callbacks = {}) {
     if (object)
       overlay.add(object);
     invalidate();
+  }
+
+  // 允许范围：虚线框，只显示不可拖。
+  function setAllowed(next) {
+    const allowed = copyBox(next);
+    replaceOverlay("allowed", allowed ? boxLines(allowed, lineMaterials.allowed) : null);
   }
 
   function setPicked(id) {
@@ -912,7 +1045,75 @@ export function createLevelView(host, callbacks = {}) {
     replaceOverlay("cells", group);
   }
 
+  // 机位与出生点标记：屏幕大小恒定的小球，机位另画一段指向目标的线；当前机位用强调色。
+  function setMarkers(next) {
+    const cameras = next?.cameras ?? [];
+    if (!cameras.length && !Array.isArray(next?.spawn)) {
+      replaceOverlay("markers", null);
+      return;
+    }
+    const group = new THREE.Group();
+    const reach = level?.bounds ? boxRadius(level.bounds) * CAMERA_LINE_RATIO : MARK_LINE;
+    const ball = (point, material) => {
+      const mesh = onTop(new THREE.Mesh(pointGeometry, material), OVERLAY_ORDER + 1);
+      mesh.position.copy(point);
+      mesh.userData.pixels = MARKER_PIXELS;
+      scalables.add(mesh);
+      group.add(mesh);
+    };
+    for (const item of cameras) {
+      if (!Array.isArray(item?.position) || !Array.isArray(item?.target))
+        continue;
+      const key = item.id === next.active ? "cameraOn" : "camera";
+      const at = new THREE.Vector3().fromArray(item.position);
+      const toward = new THREE.Vector3().fromArray(item.target).sub(at);
+      ball(at, markerMaterials[key]);
+      if (toward.lengthSq() > 0)
+        group.add(segment(at, at.clone().addScaledVector(toward.clone().normalize(), Math.min(reach, toward.length())), markerLines[key]));
+    }
+    if (Array.isArray(next.spawn))
+      ball(new THREE.Vector3().fromArray(next.spawn), markerMaterials.spawn);
+    replaceOverlay("markers", group);
+  }
+
   // ---- 镜头 ----
+  function setFov(vertical) {
+    camera.fov = vertical;
+    camera.updateProjectionMatrix();
+    invalidate();
+  }
+
+  function leaveWalk() {
+    if (nav !== "walk")
+      return;
+    setNav("orbit");
+    callbacks.onNav?.("orbit");
+  }
+
+  // 飞到一个机位的位置与朝向；fovDeg 是水平视场角（与出图一致），按视口宽高比换成垂直视场角。
+  function flyTo(position, target, fovDeg) {
+    if (!Array.isArray(position) || !Array.isArray(target))
+      return;
+    leaveWalk();
+    if (fovDeg > 0)
+      setFov(THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(fovDeg) / 2) / (camera.aspect || 1))));
+    animateTo(new THREE.Vector3().fromArray(target), new THREE.Vector3().fromArray(position));
+  }
+
+  // 回到全景：恢复默认视场角，框住全部近景与中景形体（没有时按落地几何的取景）。
+  function frameAll() {
+    leaveWalk();
+    setFov(DEFAULT_FOV);
+    if (!frameBox) {
+      if (level)
+        frameLevel();
+      return;
+    }
+    const center = boxCenter(frameBox);
+    animation = null;
+    aim(center, fitDistance(boxRadius(frameBox)));
+  }
+
   function animateTo(target, position) {
     animation = { start: performance.now(), fromTarget: orbit.target.clone(), toTarget: target.clone(), fromPosition: camera.position.clone(), toPosition: position.clone() };
     schedule();
@@ -1039,6 +1240,8 @@ export function createLevelView(host, callbacks = {}) {
     if (nav !== "walk")
       return;
     if (event.key === "Escape") {
+      // 标记已处理：关卡面板的 Esc（清除选取）不再响应这一次。
+      event.preventDefault();
       setNav("orbit");
       callbacks.onNav?.("orbit");
       return;
@@ -1079,9 +1282,11 @@ export function createLevelView(host, callbacks = {}) {
 
   function setClip(clip) {
     clipPlane = clipPlaneFor(clip);
-    for (const material of Object.values(materials)) {
+    for (const material of [...Object.values(materials), ...Object.values(zoneMaterials)]) {
+      // 只有剖切从无到有（或反过来）才需要重编着色器；平面移动不需要。
+      if (Boolean(material.clippingPlanes) !== Boolean(clipPlane))
+        material.needsUpdate = true;
       material.clippingPlanes = clipPlane ? [clipPlane] : null;
-      material.needsUpdate = true;
     }
     invalidate();
   }
@@ -1091,8 +1296,10 @@ export function createLevelView(host, callbacks = {}) {
     refreshScene();
   }
 
-  function setIdentities(next) {
+  // fade：未标为可改的物件半透明虚化（快速选取时使用）。
+  function setIdentities(next, options = {}) {
     identities = next ?? null;
+    fade = Boolean(identities) && Boolean(options.fade);
     refreshScene();
   }
 
@@ -1129,5 +1336,5 @@ export function createLevelView(host, callbacks = {}) {
     canvas.remove();
   }
 
-  return { setLevel, setTool, setNav, setClip, setLayer, setIdentities, setBox, setPicked, setChanges, setMarks, setCells, focusBox, focusPoint, setActive, dispose };
+  return { setLevel, setProxies, setShading, setMarkers, setTool, setNav, setClip, setLayer, setIdentities, setBox, setAllowed, setPicked, setChanges, setMarks, setCells, focusBox, focusPoint, flyTo, frameAll, setActive, dispose };
 }

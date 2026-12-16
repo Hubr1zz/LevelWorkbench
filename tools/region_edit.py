@@ -1,7 +1,7 @@
 """区域修改（区域编辑规范第 4 节）：取出区域包、交给 agent 在 Blender 中修改、合并校验、确认与撤销。
 
-python tools/region_edit.py start <scene.json> (--box X0 Y0 Z0 X1 Y1 Z1 | --pick ID | --cell I J K) --prompt "…" [--no-agent]
-python tools/region_edit.py start <scene.json> --generate (--cell I J K | --pick ID) [--prompt "…"] [--no-agent]   分块生成（第 5 节）
+python tools/region_edit.py start <scene.json> ([--box X0 Y0 Z0 X1 Y1 Z1] [--select ID…] | --cell I J K) --prompt "…" [--no-agent]
+python tools/region_edit.py start <scene.json> --generate (--cell I J K | --select ID) [--prompt "…"] [--no-agent]   分块生成（第 5 节）
 python tools/region_edit.py unlock <scene.json> <editId> <物件 ID>… [--no-agent]
 python tools/region_edit.py check <scene.json> <editId>
 python tools/region_edit.py review <scene.json> <editId>
@@ -9,6 +9,7 @@ python tools/region_edit.py accept|reject|undo <scene.json> <editId>
 python tools/region_edit.py list <scene.json>
 通用选项：[--blender PATH] [--codex PATH] [--model NAME]
 
+--box 快速选取与它接触的模型，--select 直接指定选中的模型（两者都给时以 --select 为准，选框只并入选取范围）。
 check 只读，不改状态；--no-agent 只导出区域包，手工修改后运行 review。
 review 与 check 在合并没有错误时还会在 Blender 中对比修改前后的几何（tools/level_geometry.py），给出告警。
 """
@@ -21,7 +22,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT, os.path.join(ROOT, "tools")]
 
 from artpipeline import level_edit  # noqa: E402
-from artpipeline.level import CONTEXT, EDITABLE, LOCKED, MODE_BOX, MODE_CELL, MODE_PICK, level_path, load_level, rounded  # noqa: E402
+from artpipeline.level import CONTEXT, EDITABLE, MODE_CELL, MODE_SELECT, level_path, load_level, mode_of, rounded  # noqa: E402
 from artpipeline.level_edit import KIND_EDIT, KIND_GENERATE, EditError  # noqa: E402
 from artpipeline.model import load_scene  # noqa: E402
 from artpipeline.region import export_package  # noqa: E402
@@ -37,12 +38,12 @@ PROMPT_PREVIEW = 30
 def _command(action, level, edit_id, *extra): return " ".join([f'"{sys.executable}"', f'"{TOOL}"', action, f'"{level.scene.path}"', edit_id, *extra])
 
 
-def review(level, edit, blender):
-    """合并校验 agent 的结果，按结果把状态置为 needs-unlock / failed / review，并打印下一步命令。返回退出码。"""
-    outcome = level_flow.review(level, edit, blender)
+def review(level, edit, blender, agent=None):
+    """合并校验 agent 的结果，按结果把状态置为 needs-unlock / failed / review，并打印下一步命令。给了 agent 时有告警先回传一轮。返回退出码。"""
+    outcome = level_flow.review(level, edit, blender, agent=agent)
     if edit["status"] == "needs-unlock":
         ids = list(dict.fromkeys(request["id"] for request in edit["unlockRequests"]))
-        print(f"同意解锁：{_command('unlock', level, edit['id'], *ids)}")
+        print(f"同意扩选：{_command('unlock', level, edit['id'], *ids)}")
         print(f"丢弃修改：{_command('reject', level, edit['id'])}")
     if edit["status"] == "review":
         print(f"接受：{_command('accept', level, edit['id'])}")
@@ -93,7 +94,7 @@ def _load_edit(level, edit_id):
 
 
 def _tools(args):
-    """agent 模式需要的 (blender, codex)；缺一个时打印提示并返回 None。在取出或解锁之前检查，免得占住范围。"""
+    """agent 模式需要的 (blender, codex)；缺一个时打印提示并返回 None。在取出或扩选之前检查，免得占住范围。"""
     blender, codex = _blender(args), find_codex(args.codex)
     if not blender:
         print("未找到 Blender：用 --blender 指定，或设置环境变量 ARTPIPELINE_BLENDER")
@@ -105,7 +106,7 @@ def _tools(args):
 
 
 def _proceed(args, level, edit, tools):
-    """取出或解锁之后：--no-agent 只导出区域包，否则交给 agent 并审阅。"""
+    """取出或扩选之后：--no-agent 只导出区域包，否则交给 agent 并审阅（有告警时回传一轮）。"""
     if args.no_agent:
         blender = _blender(args)
         work = export_package(level, edit, blender or "blender")
@@ -116,9 +117,10 @@ def _proceed(args, level, edit, tools):
         print(f"修改完成后运行：{_command('review', level, edit['id'])}")
         return 0
     blender, codex = tools
-    if not run_agent(level, edit, CodexAgent(codex, args.model), blender):
+    agent = CodexAgent(codex, args.model)
+    if not run_agent(level, edit, agent, blender):
         return 1
-    return review(level, edit, blender)
+    return review(level, edit, blender, agent)
 
 
 def _start(args, level):
@@ -127,16 +129,14 @@ def _start(args, level):
         tools = _tools(args)
         if tools is None:
             return 1
-    mode = MODE_BOX
-    if args.pick:
-        mode = MODE_PICK
-    if args.cell:
-        mode = MODE_CELL
-    box = {"min": args.box[:3], "max": args.box[3:]} if args.box else None
+    mode = MODE_CELL if args.cell else MODE_SELECT
+    box = None
+    if args.box:
+        box = {"min": args.box[:3], "max": args.box[3:]}
     kind = KIND_GENERATE if args.generate else KIND_EDIT
-    edit = level_edit.begin(level, mode, box=box, picked=args.pick, cell=args.cell, prompt=args.prompt, kind=kind)
+    edit = level_edit.begin(level, mode, box=box, selected=args.select, cell=args.cell, prompt=args.prompt, kind=kind)
     counts = Counter(edit["identities"].values())
-    print(f"已取出 {edit['id']}：可改 {counts[EDITABLE]} · 锁定 {counts[LOCKED]} · 上下文 {counts[CONTEXT]}")
+    print(f"已取出 {edit['id']}：可改 {counts[EDITABLE]} · 上下文 {counts[CONTEXT]}")
     return _proceed(args, level, edit, tools)
 
 
@@ -149,7 +149,7 @@ def _unlock(args, level):
     edit = _load_edit(level, args.edit_id)
     edit.pop("unlockRequests", None)
     level_edit.approve_unlock(level, edit, args.ids)
-    print(f"已解锁 {'、'.join(args.ids)}，{edit['id']} 重新取出")
+    print(f"已把 {'、'.join(args.ids)} 加入选取，{edit['id']} 重新取出")
     return _proceed(args, level, edit, tools)
 
 
@@ -173,16 +173,27 @@ def _undo(args, level):
     return 0
 
 
+def _target(level, edit):
+    """列表里的修改对象：整格为格子索引，选取为选中个数与选取范围。"""
+    if mode_of(edit) == MODE_CELL:
+        return "格子 " + "·".join(map(str, edit["cell"]))
+    selected = level_edit.selected_of(edit)
+    try:
+        low, high = level_edit.selection_box(level, edit)
+    except EditError:
+        return f"已选 {len(selected)}"
+    return f"已选 {len(selected)}  {rounded(low)} ~ {rounded(high)}"
+
+
 def _list(args, level):
     edits = level_edit.list_edits(level)
     if not edits:
         print("还没有修改")
     for edit in edits:
-        box = edit["box"]
-        mode = edit["mode"]
+        mode = mode_of(edit)
         if level_edit.kind_of(edit) == KIND_GENERATE:
             mode += " gen"
-        print(f"{edit['id']}  {edit['status']:<12}  {mode:<8}  {rounded(box['min'])} ~ {rounded(box['max'])}  {edit.get('prompt', '')[:PROMPT_PREVIEW]}")
+        print(f"{edit['id']}  {edit['status']:<12}  {mode:<10}  {_target(level, edit)}  {edit.get('prompt', '')[:PROMPT_PREVIEW]}")
     return 0
 
 
@@ -206,15 +217,14 @@ def _arguments():
     common.add_argument("--model", help="agent 用的模型，默认取 ARTPIPELINE_CODEX_MODEL，都没有时用 Codex 自己的默认配置")
     parser = argparse.ArgumentParser(description="区域修改：取出、agent 修改、审阅、接受与撤销")
     commands = parser.add_subparsers(dest="command", required=True)
-    start = commands.add_parser("start", parents=[common], help="框选 / 点选 / 整格取出一个修改")
-    target = start.add_mutually_exclusive_group(required=True)
-    target.add_argument("--box", type=float, nargs=6, metavar=("X0", "Y0", "Z0", "X1", "Y1", "Z1"))
-    target.add_argument("--pick", metavar="ID")
-    target.add_argument("--cell", type=int, nargs=3, metavar=("I", "J", "K"))
+    start = commands.add_parser("start", parents=[common], help="选取（选框 / 指定物件）或整格取出一个修改")
+    start.add_argument("--box", type=float, nargs=6, metavar=("X0", "Y0", "Z0", "X1", "Y1", "Z1"), help="快速选取与选框接触的模型")
+    start.add_argument("--select", nargs="+", metavar="ID", help="直接指定选中的模型")
+    start.add_argument("--cell", type=int, nargs=3, metavar=("I", "J", "K"), help="整格（地形）")
     start.add_argument("--prompt", default="", help="一句话描述要做的修改；--generate 时为可选的补充要求")
-    start.add_argument("--generate", action="store_true", help="分块生成：把整格或一个超大物件的粗层替换成正式模型")
+    start.add_argument("--generate", action="store_true", help="分块生成：把一个地形格或一个结构的粗层替换成正式模型")
     start.add_argument("--no-agent", action="store_true", help="只导出区域包，手工修改")
-    unlock = commands.add_parser("unlock", parents=[common], help="同意解锁锁定物件并重新修改")
+    unlock = commands.add_parser("unlock", parents=[common], help="同意扩选：把申请的上下文物件加入选取并重新修改")
     unlock.add_argument("edit_id")
     unlock.add_argument("ids", nargs="+", metavar="ID")
     unlock.add_argument("--no-agent", action="store_true", help="只重新导出区域包")
@@ -224,8 +234,12 @@ def _arguments():
     args = parser.parse_args()
     if args.command != "start":
         return args
-    if args.generate and args.box:
-        parser.error("--generate 只能配 --cell 或 --pick")
+    if args.cell and (args.box or args.select):
+        parser.error("--cell 不能与 --box / --select 同时使用")
+    if not args.cell and not args.box and not args.select:
+        parser.error("需要 --box、--select 或 --cell 之一")
+    if args.generate and (args.box or (args.select and len(args.select) != 1)):
+        parser.error("--generate 只能配 --cell 或一个 --select ID")
     if not args.generate and not args.no_agent and not args.prompt.strip():
         parser.error("交给 agent 修改时必须给出 --prompt")
     return args

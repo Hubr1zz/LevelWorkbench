@@ -1,5 +1,6 @@
 // ArtPipeline 工作台前端：读 /api/state 渲染三栏，所有写操作走 API，返回新状态后整体重绘。
 // 左栏是本阶段清单（含参考看板入口）；中栏是机位查看，或打开看板后的讨论 / 挑图；右栏是可活动区域，或看板上下文（画面描述、发给 agent 的图、生成简报）。两侧栏可折叠。
+// 中栏有 3D（代理体或落地几何）/ 机位图 / 俯视分区三种视图，用页签切换。
 import { $, ui, busy, api, store, applyState, onState, toggleSide } from "./core.js";
 import { renderTopbar, runValidate, CLICKS as topbarClicks } from "./topbar.js";
 import { renderViewer, CLICKS as viewerClicks } from "./viewer.js";
@@ -9,6 +10,7 @@ import { scheduleAssetsPoll, updateAssetDraft, CLICKS as assetsClicks } from "./
 import { renderBoard, renderOpenBoard, onBoardChange, CLICKS as boardClicks } from "./board.js";
 import { CLICKS as pickClicks } from "./pick.js";
 import { initLevel, renderLevel } from "./level.js";
+import { initProxy, renderProxy } from "./proxy.js";
 
 onState("topbar", renderTopbar);
 onState("todo", renderTodo);
@@ -16,8 +18,10 @@ onState("viewer", renderViewer);
 onState("nav", renderNav);
 onState("board", renderBoard, renderOpenBoard);
 onState("assetsPoll", scheduleAssetsPoll);
-// 关卡视图在 viewer 之后渲染（viewer 决定 ui.view 是否可用）；看板打开时视口停止渲染。
+// 3D 视图在 viewer 之后渲染（viewer 决定 ui.view 是否可用）；看板打开时视口停止渲染。
+onState("proxy", () => renderProxy(ui.view === "proxy" && !ui.boardId));
 onState("level", () => renderLevel(store.state, ui.view === "level" && !ui.boardId));
+initProxy();
 initLevel();
 
 const CLICK_HANDLERS = [
