@@ -17,6 +17,7 @@ sys.path[:0] = [ROOT, os.path.join(ROOT, "tools")]
 
 from artpipeline import level  # noqa: E402
 from artpipeline.glb import GlbError  # noqa: E402
+from artpipeline.level_writer import level_writer  # noqa: E402
 from artpipeline.model import load_json, load_scene  # noqa: E402
 from artpipeline.report import Report  # noqa: E402
 from artpipeline.rules import validate_scene  # noqa: E402
@@ -75,6 +76,17 @@ def _summary(objects, manifest):
 
 def main():
     args = _arguments()
+    if not args.force:
+        return bootstrap(args)
+    try:
+        with level_writer(args.scene):
+            return bootstrap(args)
+    except level.EditError as error:
+        print(error)
+        return 1
+
+
+def bootstrap(args):
     data_report = validate_scene(args.scene)
     if "schema.invalid" in data_report.codes():
         data_report.print_text()
@@ -106,6 +118,9 @@ def main():
         level.write_json(os.path.join(temp_dir, level.LEVEL_FILE), data)
         os.remove(manifest_path)
         # 旧目录先改名再换入新目录，最后才删：改名失败（如文件被占用）时旧数据原样保留
+        if os.path.exists(level_dir) and not args.force:
+            print("固化期间已生成落地几何，保留已有数据。")
+            return 1
         if os.path.exists(level_dir):
             old_dir = tempfile.mkdtemp(prefix=OLD_PREFIX, dir=scene.dir)
             os.rmdir(old_dir)

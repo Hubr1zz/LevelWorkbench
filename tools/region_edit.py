@@ -22,6 +22,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT, os.path.join(ROOT, "tools")]
 
 from artpipeline import level_edit  # noqa: E402
+from artpipeline.level_writer import level_writer  # noqa: E402
 from artpipeline.level import CONTEXT, EDITABLE, MODE_CELL, MODE_SELECT, level_path, load_level, mode_of, rounded  # noqa: E402
 from artpipeline.level_edit import KIND_EDIT, KIND_GENERATE, EditError  # noqa: E402
 from artpipeline.model import load_scene  # noqa: E402
@@ -87,8 +88,13 @@ def _blender(args):
 
 
 def _load_edit(level, edit_id):
+    if not level_edit.EDIT_ID.fullmatch(edit_id):
+        raise EditError("无效的修改编号")
     try:
-        return level_edit.load_edit(level, edit_id)
+        edit = level_edit.load_edit(level, edit_id)
+        if edit.get("conversational"):
+            raise EditError("多轮会话请在工作台中操作，CLI 仅支持单轮区域包。")
+        return edit
     except OSError:
         raise EditError(f"没有这个修改：{edit_id}") from None
 
@@ -251,9 +257,11 @@ def main():
     if not os.path.isfile(level_path(scene)):
         print("没有落地几何，先运行 tools/level_bootstrap.py")
         return 1
-    level = load_level(scene)
     try:
-        return COMMANDS[args.command](args, level)
+        if args.command in ("check", "list"):
+            return COMMANDS[args.command](args, load_level(scene))
+        with level_writer(args.scene):
+            return COMMANDS[args.command](args, load_level(scene))
     except EditError as error:
         print(error)
         return 1

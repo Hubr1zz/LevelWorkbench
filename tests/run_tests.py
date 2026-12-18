@@ -2032,16 +2032,17 @@ def _level_manual_cases(temp_root):
     _check("手工路径：已接受的 changes 取 patch，新物件的 mesh 指向 level/meshes 且可 GET", set(changes) == {"o_e0001_0", "inside"} and "/level/meshes/" in changes["o_e0001_0"]["after"]["mesh"] and client.get(changes["o_e0001_0"]["after"]["mesh"]).status_code == 200, json.dumps(changes, ensure_ascii=False)[:400])
     other = _create_edit(client, box={"min": [100, 100, 0], "max": [120, 120, 16]})
     _check("手工路径：与已接受的修改不冲突，但同一区域再取出可以（已接受的不算进行中）", other.status_code == 200, other.text)
+    _check("手工路径：同一区域仍被占用时禁止撤销", client.post(f"/api/level/edits/{edit_id}/undo").status_code == 409)
+    second = other.json()["edit"]["id"]
+    _wait_edit(client, second)
+    response = client.post(f"/api/level/edits/{second}/reject")
+    _check("手工路径：丢弃草稿 → 状态 rejected", response.status_code == 200 and response.json()["edit"]["status"] == "rejected", response.text)
     response = client.post(f"/api/level/edits/{edit_id}/undo")
     body = response.json()
     objects = {obj["id"] for obj in body["level"]["objects"]}
     _check("手工路径：撤销 → 状态 undone、inside 恢复、新物件移除", response.status_code == 200 and body["edit"]["status"] == "undone" and "inside" in objects and "o_e0001_0" not in objects and body["edit"]["canUndo"] is False, json.dumps(body["edit"], ensure_ascii=False)[:300])
     response = client.post(f"/api/level/edits/{edit_id}/undo")
     _check("手工路径：再次撤销 → 409", response.status_code == 409, response.text)
-    second = other.json()["edit"]["id"]
-    _wait_edit(client, second)
-    response = client.post(f"/api/level/edits/{second}/reject")
-    _check("手工路径：丢弃草稿 → 状态 rejected", response.status_code == 200 and response.json()["edit"]["status"] == "rejected", response.text)
     _check("手工路径：不存在的修改 → 404", client.get("/api/level/edits/e9999").status_code == 404 and client.post("/api/level/edits/e9999/accept").status_code == 404)
     edit = load_edit(load_level(load_scene(bench.scene_path)), second)
     edit["status"] = "running"
@@ -2352,6 +2353,111 @@ def _report_points_cases():
     _check("报告：add(points=…) 写进条目；没有 points 或为空列表时不写这个键", warnings[0]["points"] == points and "points" not in warnings[1] and "points" not in warnings[2], str(warnings))
 
 
+def _session_cases(temp_root):
+    agent = FakeEditAgent({"add": [ROCK_ADD], "summary": "加石头"})
+    client, bench = _level_client(temp_root, "level_session", FAKE_BLENDER, agent)
+    bridge = client.app.state.bridge
+    headers = {"X-Bridge-Token": bridge.token}
+    snapshot = client.get("/api/bridge/snapshot", headers=headers).json()
+    denied = client.get("/api/bridge/snapshot", headers={"X-Bridge-Token": "invalid"})
+    invalid = client.post("/api/bridge/events", headers=headers, json={"type": "level.patch", "payload": {"ids": []}})
+    _check("桥接：拒绝错误凭证和伪造正式事件", denied.status_code == 403 and invalid.status_code == 400)
+    client.post("/api/bridge/events", headers=headers, json={"type": "selection", "payload": {"ids": ["inside"]}})
+    events = client.get("/api/bridge/events", headers=headers, params={"after": snapshot["cursor"]}).json()
+    _check("桥接：从快照游标增量读取选择", [event["payload"] for event in events["events"]] == [{"ids": ["inside"]}])
+    _check("桥接：失效的事件游标要求恢复快照", bridge.poll(events["cursor"] + 1)["reset"])
+    from artpipeline.level import file_revision, write_json
+    probe = os.path.join(temp_root, "revision.json")
+    write_json(probe, {"n": 1})
+    os.utime(probe, (1700000000, 1700000000))
+    revision = file_revision(probe)
+    write_json(probe, {"n": 2})
+    os.utime(probe, (1700000000, 1700000000))
+    _check("桥接：相同时间和大小的原子替换能够区分版本", file_revision(probe) != revision)
+    begin_body = dict(agent=True, conversational=True, expectedLevelRevision=snapshot["version"], requestId="create-1")
+    created = _create_edit(client, **begin_body)
+    assert created.status_code == 200, created.text
+    edit_id = created.json()["edit"]["id"]
+    url = f"/api/level/edits/{edit_id}"
+    first = _wait_edit(client, edit_id)
+    assert first["status"] == "review", first
+    published = bridge.poll(events["cursor"])["events"]
+    _check("桥接：候选发布时通知锁和当前版本", {item["type"] for item in published} == {"session", "candidate", "locks"} and published[-1]["payload"]["turnId"] == first["head"])
+    duplicate = _create_edit(client, **begin_body)
+    conflict = _create_edit(client, **{**begin_body, "requestId": "create-2"})
+    _check("会话：重复创建幂等，验收仍独占选区", duplicate.json()["edit"]["id"] == edit_id and conflict.status_code == 409)
+    added = first["changes"][0]["id"]
+
+    def post(detail, op, request_id, **params):
+        return client.post(f"{url}/{op}", json={"requestId": request_id, "expectedSessionRevision": detail["sessionRevision"], "parentTurnId": detail["head"], **params})
+
+    def follow(detail, name, result):
+        agent.result = result
+        response = post(detail, "turns", name, prompt=name)
+        assert response.status_code == 200, response.text
+        return _wait_edit(client, edit_id)
+
+    second = follow(first, "设为装饰", {"modify": [{"id": added, "nav": "decor"}], "summary": "改装饰"})
+    assert second["head"] != first["head"], second
+    _check("会话：第二轮可改第一轮新增物件，正式关卡不变", second["changes"][0]["after"]["nav"] == "decor" and client.get("/api/level").json()["version"] == snapshot["version"])
+    _check("会话：旧窗口不能接受新候选", post(first, "accept", "stale").status_code == 409)
+    third = follow(second, "删掉", {"remove": [added], "summary": "删掉石头"})
+    _check("会话：删除抵消新增", third["status"] == "review" and third["changes"] == [], str(third)[:500])
+    response = post(third, "checkout", "back", turnId=second["head"])
+    assert response.status_code == 200, response.text
+    back = response.json()["edit"]
+    blocked = follow(back, "越界", {"modify": [{"id": "near", "nav": "decor"}]})
+    _check("会话：修改只读物件失败，保留父候选", blocked["head"] == second["head"] and blocked["status"] == "review" and bool(blocked["error"]))
+    branch = follow(blocked, "分支", {"add": [ROCK_ADD], "summary": "再加一块"})
+    _check("会话：从历史分支追加不复用 ID", len({item["id"] for item in branch["changes"]}) == 2)
+    agent.result = {"modify": [{"id": "far", "nav": "decor"}]}
+    distant = _create_edit(client, agent=True, box=None, selected=["far"]).json()["edit"]["id"]
+    _wait_edit(client, distant)
+    assert client.post(f"/api/level/edits/{distant}/accept").status_code == 200
+    accepted = post(branch, "accept", "accept-1")
+    assert accepted.status_code == 200, accepted.text
+    current = {item["id"]: item for item in accepted.json()["level"]["objects"]}
+    _check("会话：提交保留远处修改", current["far"]["nav"] == current[added]["nav"] == "decor")
+    undone = post(accepted.json()["edit"], "undo", "undo-1").json()
+    _check("会话：一次撤销整个分支", undone["edit"]["status"] == "undone" and added not in {item["id"] for item in undone["level"]["objects"]})
+    blocking = BlockingEditAgent({"add": [ROCK_ADD]})
+    bench.agent = blocking
+    begin_body.update(expectedLevelRevision=undone["level"]["version"], requestId="cancel")
+    running = _create_edit(client, **begin_body).json()["edit"]
+    edit_id = running["id"]
+    url = f"/api/level/edits/{edit_id}"
+    try:
+        cancelled = post(running, "cancel-turn", "cancel-1")
+        _check("会话：取消本轮仍持锁", cancelled.status_code == 200 and _create_edit(client).status_code == 409, cancelled.text[:500])
+    finally:
+        blocking.release.set()
+    cancelled = _wait_edit(client, edit_id)
+    _check("会话：取消无候选回到草稿", cancelled["status"] == "draft" and not cancelled["head"], str(cancelled)[:500])
+    discarded = post(cancelled, "reject", "discard")
+    _check("会话：丢弃不改正式关卡", discarded.status_code == 200 and discarded.json()["level"]["version"] == begin_body["expectedLevelRevision"])
+
+    # 用真实磁盘记录模拟上一次应用在执行中退出，新实例没有任务线程。
+    from fastapi.testclient import TestClient
+    from workbench.server import create_app
+    level = load_level(load_scene(bench.scene_path))
+    record = load_edit(level, edit_id)
+    record.update(status="running", pendingTurnId=record["turns"][-1]["turnId"])
+    record["turns"][-1]["status"] = "running"
+    with open(os.path.join(edit_dir(level, edit_id), "edit.json"), "w", encoding="utf-8") as stream:
+        json.dump(record, stream)
+    client = TestClient(create_app(bench.scene_path, None, agent))
+    client.app.state.bench.blender = FAKE_BLENDER
+    restored = _edit_detail(client, edit_id)
+    _check("会话：重启后标记中断、仍持锁", restored["status"] == "draft" and restored["turns"][-1]["status"] == "interrupted" and _create_edit(client).status_code == 409)
+    requested = follow(restored, "申请扩选", {"unlockRequests": [{"id": "near", "reason": "接缝"}]})
+    _check("会话：只允许批准已申请的扩选", requested["status"] == "needs-unlock" and post(requested, "unlock", "other", ids=["far"]).status_code == 400)
+    agent.result = {"modify": [{"id": "near", "nav": "decor"}]}
+    assert post(requested, "unlock", "approved", ids=["near"]).status_code == 200
+    expanded = _wait_edit(client, edit_id)
+    _check("会话：批准后重算范围并重新生成", expanded["status"] == "review" and expanded["allowed"]["max"][0] == 132 and expanded["changes"][0]["id"] == "near")
+    post(expanded, "reject", "end")
+
+
 def _workbench_level_cases(temp_root):
     _report_points_cases()
     _level_view_cases(temp_root)
@@ -2360,6 +2466,7 @@ def _workbench_level_cases(temp_root):
     _level_request_cases(temp_root)
     _level_agent_cases(temp_root, os.environ.get("ARTPIPELINE_BLENDER") or FAKE_BLENDER)
     _level_generate_cases(temp_root)
+    _session_cases(temp_root)
 
 
 def _workbench_cases(temp_root):

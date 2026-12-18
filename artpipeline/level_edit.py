@@ -196,12 +196,12 @@ def set_status(level, edit, status):
     return edit
 
 
-def merge(level, edit, result):
+def merge(level, edit, result, work=None, original_level=None, identities=None, id_prefix=None, sources=None):
     """按 result.json 生成候选清单并校验；只读，不写任何文件。"""
     report = Report(level.path, "edit")
     if not check_schema(result, "edit-result.schema.json", report, "edit.result-invalid", "修改结果"):
         return Merge(report)
-    merger = _Merger(level, edit, report)
+    merger = _Merger(level, edit, report, work=work, original_level=original_level, identities=identities, id_prefix=id_prefix, sources=sources)
     merger.check_fresh()
     requests = result.get("unlockRequests", [])
     if requests:
@@ -218,13 +218,16 @@ def _inside(path, root):
 
 
 class _Merger:
-    def __init__(self, level, edit, report):
+    def __init__(self, level, edit, report, work=None, original_level=None, identities=None, id_prefix=None, sources=None):
         self.level = level
+        self.original_level = original_level or level
         self.edit = edit
         self.report = report
-        self.identities = classify(level, edit)
+        self.identities = identities if identities is not None else classify(level, edit)
         self.objects = level.index()
-        self.work = os.path.normpath(work_dir(level, edit["id"]))
+        self.work = os.path.normpath(work or work_dir(level, edit["id"]))
+        self.id_prefix = id_prefix or edit["id"]
+        self.source_files = dict(sources or {})
         snapshot_meshes = edit["snapshot"]["meshes"]
         self.existing = {}
         for path, digest in sorted(snapshot_meshes.items()):
@@ -240,8 +243,9 @@ class _Merger:
         """取出后的变化：可改物件 → edit.stale；其余物件与 meshes/ 已有文件 → edit.outside-changed。
         其他修改经接受或撤销改动的物件不算：4.5 允许范围不相交的修改并行，先接受的那个不应让其余的失效。"""
         before = self.edit["snapshot"]["objects"]
-        now = {obj_id: entry_hash(obj) for obj_id, obj in self.objects.items()}
-        settled = {item["id"] for other in list_edits(self.level) if other["id"] != self.edit["id"] and other["status"] in ("accepted", "undone") for item in other.get("patch", [])}
+        settled = {item["id"] for other in list_edits(self.original_level) if other["id"] != self.edit["id"] and other["status"] in ("accepted", "undone") for item in other.get("patch", [])}
+        current = self.original_level.index()
+        now = {obj_id: entry_hash(obj) for obj_id, obj in current.items()}
         for obj_id in sorted(set(before) | set(now)):
             if before.get(obj_id) == now.get(obj_id):
                 continue
@@ -250,7 +254,7 @@ class _Merger:
                 continue
             if obj_id not in settled:
                 self._error("edit.outside-changed", f"可改集合之外的物件 {obj_id} 在取出后发生变化", obj_id)
-        meshes = self.level.mesh_hashes()
+        meshes = self.original_level.mesh_hashes()
         for path, digest in sorted(self.edit["snapshot"]["meshes"].items()):
             if meshes.get(path) != digest:
                 self._error("edit.outside-changed", f"网格文件在取出后被改动或删除：{path}", path)
@@ -327,7 +331,7 @@ class _Merger:
             if layer_of(entry) == TERRAIN and layer_of(old) != TERRAIN:
                 check_terrain_size(self.level, entry, self.report, item["id"])
             return entry  # 只改 nav / layer：几何没变，不重算也不重查范围
-        mesh_file = self.level.resolve(old["mesh"])
+        mesh_file = self.source_files.get(old["mesh"], self.level.resolve(old["mesh"]))
         if "mesh" in item:
             resolved = self._resolve_mesh(item["mesh"], item["id"])
             if resolved is None:
@@ -341,7 +345,7 @@ class _Merger:
 
     def _added(self, index, item):
         target = f"add[{index}]"
-        entry = {"id": f"o_{self.edit['id']}_{index}"}
+        entry = {"id": f"o_{self.id_prefix}_{index}"}
         entry.update({key: item[key] for key in ("name", "source") if key in item})
         if "source" in item and item["source"] not in self.sources:
             self._error("id.unknown", f"source 引用了不存在的形体或群落实例：{item['source']}", target)
@@ -383,7 +387,7 @@ class _Merger:
         if digest in self.new_meshes:
             return self.new_meshes[digest]
         stem, extension = os.path.splitext(os.path.basename(source))
-        name = f"{MESH_DIR}/{self.edit['id']}_{stem}"
+        name = f"{MESH_DIR}/{self.id_prefix}_{stem}"
         destination, counter = f"{name}{extension}", 2
         while destination in self.used:
             destination, counter = f"{name}_{counter}{extension}", counter + 1
@@ -455,10 +459,26 @@ def reject(level, edit):
     return set_status(level, edit, "rejected")
 
 
+def check_undo_conflicts(level, edit):
+    """撤销可能复原已删除物件，旧选区此时已无法从当前清单推算。"""
+    touched = {item["id"] for item in edit["patch"]}
+    boxes = [box_of(obj) for item in edit["patch"] for obj in (item["before"], item["after"]) if obj]
+    for other in list_edits(level):
+        if other["id"] == edit["id"] or other["status"] not in ACTIVE:
+            continue
+        ranges = _ranges(level, other)
+        if not ranges:
+            continue
+        writes, reads, owned = ranges
+        if touched & owned or any(boxes_touch(box, reads) or boxes_touch(box, writes) for box in boxes):
+            raise EditError(f"撤销会影响进行中的修改 {other['id']}，请先结束该修改")
+
+
 def undo(level, edit):
     """撤销：反向应用 patch。之后的修改动过同一批物件时拒绝。网格文件不删除。"""
     if edit["status"] != "accepted":
         raise EditError(f"只能撤销已接受的修改，{edit['id']} 状态为 {edit['status']}")
+    check_undo_conflicts(level, edit)
     require_state(level, edit["patch"], "after", "物件 {id} 在 " + edit["id"] + " 之后又被改动，需先撤销之后的修改")
     _apply_patch(level, edit["patch"], "before")
     edit["status"] = "undone"

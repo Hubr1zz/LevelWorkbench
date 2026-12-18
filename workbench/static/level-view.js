@@ -422,10 +422,28 @@ export function createLevelView(host, callbacks = {}) {
       return;
     loadedVersion = next.version;
     const token = ++loadToken;
-    for (const record of baseRecords.values())
-      removeRecord(record);
-    baseRecords = new Map((next.objects ?? []).map((data) => [data.id, createRecord(data)]));
-    const byUrl = groupByMesh(baseRecords.values());
+    const pending = [];
+    const updated = new Map();
+    for (const data of next.objects ?? []) {
+      let record = baseRecords.get(data.id);
+      if (record && record.data.mesh === data.mesh && record.meshes.length) {
+        record.data = data;
+        record.group.matrix.copy(rowMajor(data.matrix));
+        record.group.matrixWorldNeedsUpdate = true;
+      } else {
+        record = createRecord(data);
+        pending.push(record);
+      }
+      updated.set(data.id, record);
+    }
+    for (const [id, record] of baseRecords) {
+      if (record !== updated.get(id))
+        removeRecord(record);
+    }
+    baseRecords = updated;
+    matricesDirty = true;
+    pickables = null;
+    const byUrl = groupByMesh(pending);
     let done = 0;
     let failed = 0;
     const report = () => {
@@ -994,6 +1012,10 @@ export function createLevelView(host, callbacks = {}) {
       if (direction && direction.lengthSq() > 0)
         group.add(segment(at, at.clone().addScaledVector(direction.normalize(), MARK_LINE), lineMaterials.danger));
     }
+    for (const lock of marks.locks ?? []) {
+      if (lock.allowed)
+        group.add(boxLines(lock.allowed, lock.status === "review" ? lineMaterials.warnBox : lineMaterials.danger));
+    }
     for (const id of marks.objects ?? []) {
       const aabb = aabbOf(id);
       if (aabb)
@@ -1336,5 +1358,11 @@ export function createLevelView(host, callbacks = {}) {
     canvas.remove();
   }
 
-  return { setLevel, setProxies, setShading, setMarkers, setTool, setNav, setClip, setLayer, setIdentities, setBox, setAllowed, setPicked, setChanges, setMarks, setCells, focusBox, focusPoint, flyTo, frameAll, setActive, dispose };
+  function viewpoint() {
+    const eye = camera.position.clone();
+    const target = eye.clone().add(camera.getWorldDirection(new THREE.Vector3()));
+    return { eye: eye.toArray(), target: target.toArray(), right: new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion).toArray() };
+  }
+
+  return { setLevel, setProxies, setShading, setMarkers, setTool, setNav, setClip, setLayer, setIdentities, setBox, setAllowed, setPicked, setChanges, setMarks, setCells, focusBox, focusPoint, flyTo, frameAll, setActive, dispose, viewpoint };
 }

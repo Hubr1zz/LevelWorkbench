@@ -543,7 +543,34 @@
       4.589,
       13.0
     ],
-    "zoneMap": "renders/stage1/zone_map.png"
+    "zoneMap": "renders/stage1/zone_map.png",
+    "zoneSlices": [
+      {
+        "zMin": -28.0,
+        "zMax": -12.0,
+        "path": "renders/stage1/zone_map_2.png"
+      },
+      {
+        "zMin": -12.0,
+        "zMax": 4.0,
+        "path": "renders/stage1/zone_map_3.png"
+      },
+      {
+        "zMin": 4.0,
+        "zMax": 20.0,
+        "path": "renders/stage1/zone_map_4.png"
+      },
+      {
+        "zMin": 20.0,
+        "zMax": 36.0,
+        "path": "renders/stage1/zone_map_5.png"
+      },
+      {
+        "zMin": 36.0,
+        "zMax": 52.0,
+        "path": "renders/stage1/zone_map_6.png"
+      }
+    ]
   },
   "assumptions": [
     {

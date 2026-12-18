@@ -14,7 +14,7 @@ import threading
 import time
 
 from artpipeline import level_edit
-from artpipeline.level import CONTEXT, EDIT_DIR, EDITABLE, LEVEL_DIR, LEVEL_FILE, MODE_CELL, MODE_SELECT, STRUCTURE, allowed_box, box_of, layer_of, load_level, mode_of, selected_of
+from artpipeline.level import CONTEXT, EDIT_DIR, EDITABLE, LEVEL_DIR, LEVEL_FILE, MODE_CELL, MODE_SELECT, STRUCTURE, allowed_box, box_of, file_revision, layer_of, load_level, mode_of, selected_of
 from artpipeline.level_edit import KIND_GENERATE, EditError, kind_of, work_dir
 from artpipeline.mathutil import aabb_center
 from artpipeline.model import load_scene
@@ -25,6 +25,7 @@ from artpipeline.schema import check_schema
 from . import level_flow
 from .agents import AGENT_LOG, plain_text
 from .level_flow import PREVIEW_NAMES, VIEWS, build_blend
+from .sessions import SessionController
 from .services import ROOT, WorkbenchError
 
 CHECK_TITLES = {
@@ -86,8 +87,12 @@ class LevelService:
     def __init__(self, bench):
         self._bench = bench
         self._jobs = {}
+        self._sessions = SessionController(self)
         self._bootstrap = {"running": False, "error": None}
         self._batch = None
+        level, _ = self._try_open()
+        if level is not None:
+            self._sessions.recover(level)
 
     # ---- 读盘 ----
     def _exists(self): return os.path.isfile(os.path.join(self._bench.dir, LEVEL_DIR, LEVEL_FILE))
@@ -147,8 +152,10 @@ class LevelService:
         return {"id": obj["id"], "name": obj.get("name") or obj["id"], "nav": obj["nav"], "layer": layer_of(obj), "aabb": _aabb_view(obj), "matrix": matrix_of(obj["transform"]), "mesh": self._mesh_url(obj["mesh"], sources)}
 
     def _edit_brief(self, edit):
-        return {"id": edit["id"], "kind": kind_of(edit), "status": edit["status"], "mode": mode_of(edit), "cell": edit.get("cell"), "selected": selected_of(edit), "prompt": edit.get("prompt", ""), "summary": edit.get("summary") or "",
-                "createdAt": edit["createdAt"], "box": edit.get("box"), "running": self._running(edit["id"])}
+        result = {"id": edit["id"], "kind": kind_of(edit), "status": edit["status"], "mode": mode_of(edit), "cell": edit.get("cell"), "selected": selected_of(edit), "prompt": edit.get("prompt", ""), "summary": edit.get("summary") or "",
+                  "createdAt": edit["createdAt"], "box": edit.get("box"), "running": self._running(edit["id"])}
+        result.update(self._sessions.brief(edit, self._running(edit["id"])))
+        return result
 
     def payload(self):
         with self._bench._lock:
@@ -222,7 +229,7 @@ class LevelService:
             views.append({"id": obj["id"], "status": status, "editId": edit_id})
         return views
 
-    def _version(self): return str(os.stat(os.path.join(self._bench.dir, LEVEL_DIR, LEVEL_FILE)).st_mtime_ns)
+    def _version(self): return file_revision(os.path.join(self._bench.dir, LEVEL_DIR, LEVEL_FILE))
 
     def _response(self, edit_id):
         """修改类接口统一的返回：{"level": payload, "edit": detail}。调用方持锁。"""
@@ -237,6 +244,8 @@ class LevelService:
 
     def _changes(self, level, edit):
         """(changes, merged)：review 时重新合并得到 patch，accepted 取 edit["patch"]，其余为 None；合并有错误时 changes 为 None。"""
+        if self._sessions.is_session(edit):
+            return self._sessions.changes(level, edit)
         if edit["status"] == "accepted":
             return self._changes_of(edit["patch"], []), None
         if edit["status"] != "review":
@@ -263,6 +272,7 @@ class LevelService:
         if edit["status"] != "accepted":
             return False, None
         try:
+            level_edit.check_undo_conflicts(level, edit)
             level_edit.require_state(level, edit["patch"], "after", "物件 {id} 在 " + edit["id"] + " 之后又被改动，需先撤销之后的修改")
         except EditError as error:
             return False, str(error)
@@ -310,6 +320,9 @@ class LevelService:
     def _detail(self, level, edit):
         edit_id, status = edit["id"], edit["status"]
         job, work = self._jobs.get(edit_id), work_dir(level, edit_id)
+        turn_id = edit.get("pendingTurnId") or edit.get("head")
+        if turn_id:
+            work = os.path.join(level_edit.edit_dir(level, edit_id), "turns", turn_id, "work")
         changes, _ = self._changes(level, edit)
         can_undo, undo_blocked = self._undo_state(level, edit)
         names = {obj["id"]: obj.get("name") or obj["id"] for obj in level.data["objects"]}
@@ -318,13 +331,18 @@ class LevelService:
         counts = None
         if changes is not None:
             counts = {kind: sum(item["kind"] == kind for item in changes) for kind in ("added", "modified", "removed")}
-        return {
+        result = {
             "id": edit_id, "kind": kind_of(edit), "status": status, "mode": mode_of(edit), "cell": edit.get("cell"), "prompt": edit.get("prompt", ""), "summary": edit.get("summary") or "", "createdAt": edit["createdAt"], "box": edit.get("box"), "selected": selected_of(edit),
             "error": edit.get("error"), "job": dict(job) if job else None, "interrupted": status == "running" and not self._running(edit_id), "hasResult": os.path.isfile(os.path.join(work, RESULT_FILE)),
             "workDir": work, "blend": blend if os.path.isfile(blend) else None, "identities": edit["identities"], "counts": counts, "changes": changes,
             "comparable": (status == "review" and bool(changes)) or (status == "accepted" and can_undo), "canUndo": can_undo, "undoBlocked": undo_blocked,
             "checks": self._check_views(edit, names), "warningNotes": edit.get("warningNotes") or [], "unlockRequests": self._unlock_requests(level, edit), "renders": self._renders(level, edit_id), "log": self._log(work),
         }
+        if self._sessions.is_session(edit):
+            result.update(self._sessions.detail(edit))
+        else:
+            result.update(conversational=False, sessionRevision=None, head=None, allowed=None)
+        return result
 
     # ---- 快速选取预演与发起 ----
     def _selection(self, body):
@@ -347,6 +365,8 @@ class LevelService:
         return {"box": result["box"], "selected": result["selected"], "identities": identities, "counts": counts, "range": result["range"], "allowed": result["allowed"], "error": result["error"]}
 
     def create(self, body):
+        if body.get("conversational") is True:
+            return self._sessions.create(body)
         box, selected = self._selection(body)
         prompt, agent = body.get("prompt", ""), bool(body.get("agent"))
         if not isinstance(prompt, str):
@@ -366,6 +386,8 @@ class LevelService:
         with self._bench._lock:
             level = self._open()
             edit = self._load_edit(level, edit_id)
+            if self._sessions.is_session(edit):
+                raise WorkbenchError(409, "对话式修改请使用会话操作")
             self._require_idle(edit_id)
             if edit["status"] not in ("draft", "running"):
                 raise WorkbenchError(409, f"修改 {edit_id} 状态为 {edit['status']}，不能运行")
@@ -379,6 +401,8 @@ class LevelService:
         with self._bench._lock:
             level = self._open()
             edit = self._load_edit(level, edit_id)
+            if self._sessions.is_session(edit):
+                raise WorkbenchError(409, "对话式修改请使用会话操作")
             self._require_idle(edit_id)
             if edit["status"] not in level_edit.ACTIVE:
                 raise WorkbenchError(409, f"修改 {edit_id} 状态为 {edit['status']}，不能审阅")
@@ -396,6 +420,8 @@ class LevelService:
         with self._bench._lock:
             level = self._open()
             edit = self._load_edit(level, edit_id)
+            if self._sessions.is_session(edit):
+                raise WorkbenchError(409, "对话式修改请使用会话操作")
             self._require_idle(edit_id)
             if edit["status"] != "needs-unlock":
                 raise WorkbenchError(409, f"修改 {edit_id} 状态为 {edit['status']}，不能扩选")
@@ -409,6 +435,8 @@ class LevelService:
         with self._bench._lock:
             level = self._open()
             edit = self._load_edit(level, edit_id)
+            if self._sessions.is_session(edit):
+                raise WorkbenchError(409, "对话式修改请使用会话操作")
             self._require_idle(edit_id)
             if edit["status"] != "review":
                 raise WorkbenchError(409, f"修改 {edit_id} 状态为 {edit['status']}，只能接受待确认的修改")
@@ -432,10 +460,18 @@ class LevelService:
         with self._bench._lock:
             level = self._open()
             edit = self._load_edit(level, edit_id)
+            if self._sessions.is_session(edit):
+                raise WorkbenchError(409, "对话式修改请使用会话操作")
             self._require_idle(edit_id)
             with _edit_errors():
                 action(level, edit)
             return self._response(edit_id)
+
+    def session_op(self, edit_id, op, body=None):
+        return self._sessions.operation(edit_id, op, body or {})
+
+    def candidate(self, edit_id, turn_id):
+        return self._sessions.candidate(edit_id, turn_id)
 
     # ---- 后台任务 ----
     def _start(self, edit_id, kind):

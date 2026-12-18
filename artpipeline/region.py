@@ -259,15 +259,19 @@ def _references(level, edit, identities, work):
     return data
 
 
-def export_package(level, edit, blender="blender"):
+def export_package(level, edit, blender="blender", work=None, sources=None, identities=None):
     """重建 work/：网格副本、region.json、region_bpy.py、edit.py 模板、运行脚本、TASK.md；生成时另有 refs/ 与 style.json。返回 work 目录。"""
-    work = work_dir(level, edit["id"])
-    if os.path.isdir(work):
-        shutil.rmtree(work)  # 连同上一轮的 result.json 一起清掉
+    if work is None:
+        work = work_dir(level, edit["id"])
+        if os.path.isdir(work):
+            shutil.rmtree(work)  # 旧版单轮修改复用 work/，会话指定的轮次目录禁止覆盖。
     os.makedirs(work)
-    identities = classify(level, edit)
+    if identities is None:
+        identities = classify(level, edit)
+    sources = sources or {}
     for mesh in dict.fromkeys(obj["mesh"] for obj in level.data["objects"] if obj["id"] in identities):
-        _copy(level.resolve(mesh), os.path.join(work, mesh))
+        source = sources.get(mesh, level.resolve(mesh))
+        _copy(source, os.path.join(work, mesh))
     data = region_data(level, edit, level.data["objects"], identities, lambda obj: obj["mesh"])
     if kind_of(edit) == KIND_GENERATE:
         data.update(_references(level, edit, identities, work))

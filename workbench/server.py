@@ -7,6 +7,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .services import DEFAULT_CANDIDATES, MAX_ASSET_FILE_BYTES, MAX_UPLOAD_BYTES, Workbench, WorkbenchError
+from .bridge import install_bridge
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 NO_CACHE = {"Cache-Control": "no-cache"}
@@ -23,6 +24,7 @@ def create_app(scene_path, blender, agent=None):
     bench = Workbench(scene_path, blender, agent)
     app = FastAPI(title="ArtPipeline 工作台", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.bench = bench
+    install_bridge(app, bench)
 
     @app.exception_handler(WorkbenchError)
     def _workbench_error(request: Request, error: WorkbenchError): return JSONResponse({"error": error.message}, status_code=error.status)
@@ -131,17 +133,14 @@ def create_app(scene_path, blender, agent=None):
     @app.post("/api/level/edits/{edit_id}/review")
     def post_level_edit_review(edit_id: str): return bench.level.review(edit_id)
 
-    @app.post("/api/level/edits/{edit_id}/unlock")
-    def post_level_edit_unlock(edit_id: str, body: dict = Body(...)): return bench.level.unlock(edit_id, body)
+    @app.get("/api/level/edits/{edit_id}/turns/{turn_id}/candidate")
+    def get_candidate(edit_id: str, turn_id: str): return bench.level.candidate(edit_id, turn_id)
 
-    @app.post("/api/level/edits/{edit_id}/accept")
-    def post_level_edit_accept(edit_id: str): return bench.level.accept(edit_id)
-
-    @app.post("/api/level/edits/{edit_id}/reject")
-    def post_level_edit_reject(edit_id: str): return bench.level.reject(edit_id)
-
-    @app.post("/api/level/edits/{edit_id}/undo")
-    def post_level_edit_undo(edit_id: str): return bench.level.undo(edit_id)
+    @app.post("/api/level/edits/{edit_id}/{op}")
+    def post_session_operation(edit_id: str, op: str, body: dict = Body(default={})):
+        if op not in ("turns", "checkout", "cancel-turn", "accept", "reject", "undo", "unlock"):
+            raise WorkbenchError(404, "未知会话操作")
+        return bench.level.session_op(edit_id, op, body)
 
     @app.get("/files/{relative:path}")
     def get_file(relative: str):

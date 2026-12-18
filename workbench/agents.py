@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 
 ASK_TIMEOUT = 240
 GENERATE_TIMEOUT = 420
@@ -59,7 +60,7 @@ class CodexAgent(BoardAgent):
         self.executable = executable
         self.model = model or os.environ.get("ARTPIPELINE_CODEX_MODEL")
 
-    def _run(self, options, prompt, images, workdir, timeout, log=None):
+    def _run(self, options, prompt, images, workdir, timeout, log=None, cancel=None):
         """提示词走 stdin（不传 PROMPT 参数时 codex 从 stdin 读取）；-i 放最后，避免多值参数吞掉其他参数。log 为路径时进程结束后写入全部输出。"""
         command = [self.executable, "exec", "--skip-git-repo-check", "--ephemeral", "-C", workdir, "-o", os.path.join(workdir, "last.txt"), *options]
         if self.model:
@@ -67,19 +68,38 @@ class CodexAgent(BoardAgent):
         for image in images:
             command += ["-i", image]
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
+        # 独立 exec 没有父桌面会话的命令服务。保留用户配置、登录和显式沙箱参数。
+        env = os.environ.copy()
+        for name in ("CODEX_APP_RUNTIME_CLI_PATH", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "CODEX_APP_TOOLS_PIPE_PATH", "CODEX_WINDOWS_REGISTERED_CORE", "CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY"):
+            env.pop(name, None)
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags, env=env)
         timed_out = False
-        try:
-            stdout, stderr = process.communicate(prompt.encode("utf-8"), timeout=timeout)
-        except subprocess.TimeoutExpired:
-            _kill_tree(process)
-            stdout, stderr = process.communicate()
-            timed_out = True
+        cancelled = False
+        started = time.monotonic()
+        pending = prompt.encode("utf-8")
+        while True:
+            try:
+                stdout, stderr = process.communicate(pending, timeout=0.5 if cancel is not None else timeout)
+                break
+            except subprocess.TimeoutExpired:
+                pending = None
+                if cancel is not None and cancel.is_set():
+                    _kill_tree(process)
+                    cancelled = True
+                    stdout, stderr = process.communicate()
+                    break
+                if time.monotonic() - started > timeout:
+                    _kill_tree(process)
+                    timed_out = True
+                    stdout, stderr = process.communicate()
+                    break
         if log:
             with open(log, "wb") as handle:
                 handle.write(stdout + stderr)
         if timed_out:
             raise AgentError("agent 超时")
+        if cancelled:
+            raise AgentError("agent 已取消")
         if process.returncode != 0:
             raise AgentError(f"agent 运行失败（退出码 {process.returncode}）：\n{_stderr_tail(stderr)}")
 
@@ -107,7 +127,7 @@ class CodexAgent(BoardAgent):
             raise AgentError("没有生成出图片")
         return max(produced, key=os.path.getmtime)
 
-    def edit(self, prompt, workdir, images=()): self._run(["-s", "workspace-write"], prompt, list(images), workdir, EDIT_TIMEOUT, log=os.path.join(workdir, AGENT_LOG))
+    def edit(self, prompt, workdir, images=(), cancel=None): self._run(["-s", "workspace-write"], prompt, list(images), workdir, EDIT_TIMEOUT, log=os.path.join(workdir, AGENT_LOG), cancel=cancel)
 
 
 def find_codex(explicit=None):

@@ -4,6 +4,7 @@ import os
 import sys
 
 import uvicorn
+from artpipeline.level_writer import EditError, level_writer
 
 from .agents import CodexAgent, find_codex
 from .server import create_app
@@ -21,6 +22,15 @@ def main():
     if not os.path.isfile(args.scene):
         print(f"场景文件不存在：{args.scene}")
         return 1
+    try:
+        with level_writer(args.scene):
+            return serve(args)
+    except EditError as error:
+        print(error)
+        return 1
+
+
+def serve(args):
     codex = find_codex(args.codex)
     agent = CodexAgent(codex, args.model) if codex else None
     app = create_app(args.scene, args.blender or os.environ.get("ARTPIPELINE_BLENDER"), agent)

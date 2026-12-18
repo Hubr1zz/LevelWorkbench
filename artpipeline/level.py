@@ -92,6 +92,13 @@ def valid_sources(scene):
     return sources
 
 
+def file_revision(path):
+    # write_json 原子替换文件。exFAT 的修改时间粒度可达两秒，连续提交还需区分文件标识。
+    state = os.stat(path)
+    # 保留接口的数字字符串格式，后两项分别容纳 128 位文件号和 64 位长度。
+    return f"{state.st_mtime_ns}{state.st_ino:039d}{state.st_size:020d}"
+
+
 def file_hash(path):
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -193,6 +200,8 @@ def editable_ids(level, edit):
 
 def selection_box(level, edit):
     """选取范围：选取模式为全部选中物件 aabb 与用户选框的外接盒；整格修改为格子盒。选中为空且没有选框时 EditError。"""
+    if edit.get("sessionBox") is not None:
+        return edit["sessionBox"]["min"], edit["sessionBox"]["max"]
     if mode_of(edit) == MODE_CELL:
         return level.cell_box(edit["cell"])
     objects = level.index()
@@ -206,6 +215,8 @@ def selection_box(level, edit):
 
 def allowed_box(level, edit):
     """允许范围：新增或修改后的物件 aabb 必须落在其中（用 box_inside 判定）。选取范围外扩 overflow，生成时外扩 generateOverflow。"""
+    if edit.get("sessionAllowed") is not None:
+        return edit["sessionAllowed"]["min"], edit["sessionAllowed"]["max"]
     key = "generateOverflow" if kind_of(edit) == KIND_GENERATE else "overflow"
     return expand_box(selection_box(level, edit), level.setting(key))
 
@@ -215,6 +226,10 @@ def read_box(level, edit): return expand_box(selection_box(level, edit), level.s
 
 def classify(level, edit):
     """{物件 ID: EDITABLE / CONTEXT}；区域包之外的物件不出现。"""
+    fixed = edit.get("sessionIdentities")
+    if fixed is not None:
+        existing = level.index()
+        return {obj_id: identity for obj_id, identity in fixed.items() if obj_id in existing}
     editable, context = set(editable_ids(level, edit)), read_box(level, edit)
     identities = {}
     for obj in level.data["objects"]:

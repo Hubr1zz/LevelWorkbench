@@ -61,6 +61,54 @@ const selectedCells = new Set(); // 选中格子的 key（"i_j_k"）
 const clip = { axis: null, value: 0, flip: false };
 const foldOpen = {};       // 折叠块的展开状态，重绘不丢
 const poller = createPoller(poll);
+let bridgeCursor = 0;
+let connected = false;
+let pendingSelection = null;
+let historyPreview = null;
+
+async function launchBlender() {
+  const state = await api("POST", "/api/bridge/launch", {});
+  $("bridgeStatus").textContent = state.connected ? "已连接" : "等待插件连接…";
+}
+
+function sendSelection(type, ids) {
+  if (connected)
+    api("POST", "/api/bridge/events", { type, payload: { ids } }).catch(error => { $("bridgeStatus").textContent = error.message; });
+}
+
+async function bridgePoll() {
+  try {
+    if (!visible || !level?.exists)
+      return;
+    const data = await api("GET", `/api/bridge/events?after=${bridgeCursor}`);
+    const refresh = (data.reset && bridgeCursor) || data.events.some(event => event.origin === "server");
+    bridgeCursor = data.cursor;
+    connected = data.connected;
+    $("bridgeStatus").textContent = connected ? "已连接" : "未连接";
+    if (refresh)
+      await refreshLevel();
+    for (const event of data.events) {
+      if (event.origin !== "blender")
+        continue;
+      const ids = event.payload.ids;
+      if (event.type === "focus" && ids.length)
+        view?.focusBox(unionBox(ids.map(aabbOf)));
+      if (event.type !== "selection" || edit || tool === "cell")
+        continue;
+      dropSelection();
+      if (ids.length) {
+        selection = { box: null, selected: ids };
+        pendingSelection = JSON.stringify(ids);
+        requestPreview(true);
+      }
+      chooseTool("select");
+    }
+  } catch (error) {
+    $("bridgeStatus").textContent = error.message;
+  } finally {
+    setTimeout(bridgePoll, connected ? 450 : 1500);
+  }
+}
 
 // ---- 视口回调 ----
 const CALLBACKS = {
@@ -352,6 +400,10 @@ function ensureView() {
 }
 
 function setEdit(detail, opening = false) {
+  if (detail.id === edit?.id && detail.sessionRevision < edit.sessionRevision)
+    return;
+  if (opening || detail.id !== edit?.id || detail.sessionRevision !== edit?.sessionRevision)
+    historyPreview = null;
   if (opening || detail.id !== edit?.id) {
     unchecked = new Set();
     side = "after";
@@ -450,6 +502,9 @@ async function sendPreview() {
   if (seq !== previewSeq || !selection || edit)
     return;
   preview = result;
+  if (result && JSON.stringify(result.selected) !== pendingSelection)
+    sendSelection("selection", result.selected);
+  pendingSelection = null;
   previewError = result?.error ?? message;
   if (view)
     syncSelectionView();
@@ -468,6 +523,7 @@ function dropSelection() {
 
 // Esc 或「清除选取」：去掉选取，全部物件恢复不透明。
 function clearSelection() {
+  sendSelection("selection", []);
   dropSelection();
   syncView();
   renderAll();
@@ -501,7 +557,7 @@ function syncView() {
     return;
   }
   view.setChanges(null);
-  view.setMarks(null);
+  view.setMarks({ locks: activeLocks() });
   view.setBox(selection?.box ?? null, { editable: true });
   if (cellMode) {
     view.setAllowed(null);
@@ -521,15 +577,19 @@ function syncEditView() {
   view.setBox(edit.box ?? null, { editable: false });
   view.setAllowed(null);
   view.setIdentities(PENDING.includes(edit.status) ? edit.identities ?? null : null);
-  if (edit.comparable)
-    view.setChanges(edit.changes ?? NO_CHANGES, { applied: edit.status === "accepted", side, tint });
+  if (edit.comparable || historyPreview)
+    view.setChanges(historyPreview?.changes ?? edit.changes ?? NO_CHANGES, { applied: edit.status === "accepted", side, tint });
   else
     view.setChanges(null);
   view.setMarks(editMarks());
 }
 
+function activeLocks() {
+  return (level?.edits ?? []).filter(item => PENDING.includes(item.status) || item.status === "review");
+}
+
 function editMarks() {
-  const marks = { points: [], objects: [], boxes: [] };
+  const marks = { points: [], objects: [], boxes: [], locks: activeLocks() };
   if (edit.status === "needs-unlock") {
     for (const request of edit.unlockRequests ?? []) {
       marks.objects.push(request.id);
@@ -539,7 +599,7 @@ function editMarks() {
   }
   if (!edit.comparable)
     return marks;
-  for (const entry of edit.checks?.warnings ?? []) {
+  for (const entry of (historyPreview ?? edit).checks?.warnings ?? []) {
     marks.points.push(...(entry.points ?? []));
     if (entry.target && objectById(entry.target))
       marks.objects.push(entry.target);
@@ -557,7 +617,8 @@ async function bootstrap() {
 
 async function startEdit(agent) {
   const prompt = $("levelPrompt").value.trim();
-  const result = await api("POST", "/api/level/edits", { ...selectionBody(), prompt, agent });
+  const session = agent ? { conversational: true, requestId: crypto.randomUUID(), expectedLevelRevision: level.version, view: view?.viewpoint() } : {};
+  const result = await api("POST", "/api/level/edits", { ...selectionBody(), prompt, agent, ...session });
   dropSelection();
   $("levelPrompt").value = "";
   applyResult(result);
@@ -574,13 +635,24 @@ async function openEdit(id) {
 
 function closeEdit() {
   edit = null;
+  historyPreview = null;
   tool = returnTool;
   view?.setTool(tool);
   syncView();
   renderAll();
 }
 
-function opBody(op) {
+function opBody(op, turnId) {
+  if (edit.conversational) {
+    const body = { requestId: crypto.randomUUID(), expectedSessionRevision: edit.sessionRevision, parentTurnId: edit.head, turnId };
+    if (op === "turns") {
+      body.prompt = $("turnPrompt").value.trim();
+      body.view = view?.viewpoint();
+    }
+    if (op === "unlock")
+      body.ids = unlockIds();
+    return body;
+  }
   if (op === "run")
     return { agent: true };
   if (op === "unlock")
@@ -588,8 +660,22 @@ function opBody(op) {
   return {};
 }
 
-async function runOp(op) {
-  applyResult(await api("POST", `/api/level/edits/${encodeURIComponent(edit.id)}/${op}`, opBody(op)));
+async function runOp(op, turnId) {
+  const id = edit.id;
+  const result = await api("POST", `/api/level/edits/${encodeURIComponent(id)}/${op}`, opBody(op, turnId));
+  if (edit?.id === id)
+    applyResult(result);
+}
+
+async function showTurn(turnId) {
+  const current = edit;
+  const candidate = turnId ? await api("GET", `/api/level/edits/${current.id}/turns/${turnId}/candidate`) : null;
+  if (current !== edit)
+    return;
+  historyPreview = candidate && { ...candidate, turnId };
+  side = "after";
+  syncView();
+  renderAll();
 }
 
 function unlockIds() { return (edit?.unlockRequests ?? []).map((request) => request.id).filter((id) => !unchecked.has(id)); }
@@ -840,7 +926,7 @@ async function editsChanged() {
 
 function editChanged(id, detail) {
   const running = Boolean(detail.job?.running);
-  if (id === edit?.id && (edit.status !== detail.status || Boolean(edit.job?.running) !== running))
+  if (id === edit?.id && (edit.status !== detail.status || edit.sessionRevision !== detail.sessionRevision || Boolean(edit.job?.running) !== running))
     return true;
   const brief = (level?.edits ?? []).find((item) => item.id === id);
   return !brief || brief.status !== detail.status || Boolean(brief.running) !== running;
@@ -929,6 +1015,7 @@ function renderEmpty() {
 }
 
 function renderToolbar() {
+  $("levelBridge").classList.toggle("hidden", !visible || !level?.exists || Boolean(level?.error));
   for (const id of ["levelTools", "levelToolsLeft", "levelNavBox"]) $(id).classList.toggle("hidden", !visible || !isReady());
   segOn("levelToolSeg", "levelTool", tool);
   segOn("levelNavSeg", "levelNav", nav);
@@ -978,7 +1065,7 @@ function renderHint() {
 }
 
 function renderCompare() {
-  $("levelCompare").classList.toggle("hidden", !edit?.comparable || !isReady());
+  $("levelCompare").classList.toggle("hidden", !(edit?.comparable || historyPreview) || !isReady());
   segOn("levelSideSeg", "levelSide", side);
   $("levelTint").checked = tint;
 }
@@ -1301,6 +1388,26 @@ function undoHtml() {
   return actionBlock(`<button data-level-op="undo"${edit.canUndo ? "" : " disabled"}>撤销</button>`, blocked);
 }
 
+function conversationHtml() {
+  const active = ["review", "draft"].includes(edit.status);
+  const turns = edit.turns.map(turn => {
+    let control = "";
+    if (turn.turnId === edit.head)
+      control = "<b>当前版本</b>";
+    else if (active && turn.status === "review")
+      control = `<button class="link" data-show-turn="${esc(turn.turnId)}">查看</button>`;
+    return `<div class="level-gap"><div class="level-row"><b>${esc(turn.turnId)}</b>${control}</div><div class="level-text">${esc(turn.prompt)}</div><div class="meta level-text">${esc(turn.error || turn.summary || turn.status)}</div></div>`;
+  }).join("");
+  if (historyPreview)
+    return turns + actionBlock(`<button data-show-turn="">返回当前版本</button><button data-level-op="checkout" data-turn="${esc(historyPreview.turnId)}">切换到 ${esc(historyPreview.turnId)}</button>`);
+  if (edit.running || edit.status === "needs-unlock")
+    return turns + stateHtml() + actionBlock('<button data-level-op="cancel-turn">取消本轮并保留会话</button>');
+  if (!active)
+    return turns + stateHtml();
+  const review = edit.status === "review" ? stateHtml() : actionBlock('<button data-level-op="reject">丢弃会话</button>');
+  return turns + failedHtml() + review + '<textarea id="turnPrompt" rows="3" placeholder="继续描述希望调整的地方"></textarea><button class="primary" data-level-op="turns">发送下一轮</button>';
+}
+
 function stateHtml() {
   if (edit.job?.running)
     return runningHtml();
@@ -1328,7 +1435,7 @@ function editHtml() {
   const way = generate ? generateLabel(edit) : selectionSummary(edit.box, editSelected(edit));
   const meta = [way, formatTime(edit.createdAt)].filter(Boolean).join(" · ");
   const fallback = generate ? "（无补充要求）" : "（手工修改）";
-  return `<button class="ghost level-back" data-level-back>← 返回选区</button><div class="level-row"><b class="ellipsis">${esc(edit.id)}</b>${statusChip(edit.status)}</div><div class="clamp level-clamp3 level-text"${promptTitle}>${esc(prompt || fallback)}</div><div class="meta">${esc(meta)}</div>${stateHtml()}`;
+  return `<button class="ghost level-back" data-level-back>← 返回选区</button><div class="level-row"><b class="ellipsis">${esc(edit.id)}</b>${statusChip(edit.status)}</div><div class="meta">${esc(meta)}</div>${edit.conversational ? conversationHtml() : `<div class="clamp level-clamp3 level-text"${promptTitle}>${esc(prompt || fallback)}</div>${stateHtml()}`}`;
 }
 
 function panelBodyHtml() {
@@ -1412,6 +1519,9 @@ export function renderLevel(state, isVisible) {
 }
 
 const LEVEL_CLICKS = [
+  ["[data-blender-launch]", element => act(element, launchBlender)],
+  ["[data-blender-focus]", () => sendSelection("focus", edit ? editSelected(edit) : selectedIds())],
+  ["[data-show-turn]", element => act(element, () => showTurn(element.dataset.showTurn))],
   ["[data-level-tool]", (element) => chooseTool(element.dataset.levelTool)],
   ["[data-level-nav]", (element) => chooseNav(element.dataset.levelNav)],
   ["[data-level-home]", () => view?.frameAll()],
@@ -1423,7 +1533,7 @@ const LEVEL_CLICKS = [
   ["[data-level-manual]", (element) => act(element, () => startEdit(false))],
   ["[data-level-edit]", (element) => act(element, () => openEdit(element.dataset.levelEdit))],
   ["[data-level-back]", closeEdit],
-  ["[data-level-op]", (element) => act(element, () => runOp(element.dataset.levelOp))],
+  ["[data-level-op]", (element) => act(element, () => runOp(element.dataset.levelOp, element.dataset.turn))],
   ["[data-level-retry]", retryEdit],
   ["[data-level-regen]", regenerateEdit],
   ["[data-level-gen]", (element) => act(element, () => askGenerate(element.dataset.levelGen))],
@@ -1502,10 +1612,16 @@ function onToggle(event) {
 
 // 描述框里 Ctrl+Enter 等于点“开始修改”；阻止冒泡，否则会触发全局的校验快捷键。
 function onPromptKey(event) {
-  if (!event.ctrlKey || event.key !== "Enter")
+  if (!event.ctrlKey || event.key !== "Enter" || event.isComposing)
     return;
   event.preventDefault();
   event.stopPropagation();
+  if (event.target.id === "turnPrompt") {
+    const send = $("levelBody").querySelector('[data-level-op="turns"]');
+    if (send && event.target.value.trim())
+      send.click();
+    return;
+  }
   const button = $("levelStart");
   if (button && !button.disabled)
     act(button, () => startEdit(true));
@@ -1521,12 +1637,17 @@ function onKey(event) {
 }
 
 export function initLevel() {
+  bridgePoll();
   document.addEventListener("click", onClick);
   document.addEventListener("keydown", onKey);
   document.addEventListener("input", onInput);
   document.addEventListener("change", onChange);
   document.addEventListener("toggle", onToggle, true);
   $("levelPrompt").addEventListener("keydown", onPromptKey);
+  $("levelBody").addEventListener("keydown", event => {
+    if (event.target.id === "turnPrompt")
+      onPromptKey(event);
+  });
   viewHooks.level = (camera) => {
     if (view && camera?.position && camera?.target)
       view.flyTo(camera.position, camera.target, camera.fovDeg);
